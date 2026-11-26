@@ -217,11 +217,36 @@ impl fmt::Display for Grantee {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    Default(Effect),
+    Explicit(Effect),
+}
+
 #[derive(Default)]
-pub struct Policies(Trie<String, HashMap<Method, Trie<String, Effect>>>);
+pub struct Policies(Trie<String, HashMap<Method, Trie<String, Rule>>>);
 
 impl Policies {
     pub(crate) fn insert(&mut self, method: Method, api: &str, effect: Effect, grantee: Grantee) {
+        self.insert_entry(method, api, Rule::Explicit(effect), grantee);
+    }
+
+    pub(crate) fn insert_defaults(&mut self, method: Method, api: &str, owner: &str) {
+        self.insert_entry(
+            method.clone(),
+            api,
+            Rule::Default(Effect::Deny),
+            Grantee::All,
+        );
+        self.insert_entry(
+            method,
+            api,
+            Rule::Default(Effect::Allow),
+            Grantee::One(owner.to_owned()),
+        );
+    }
+
+    fn insert_entry(&mut self, method: Method, api: &str, effect: Rule, grantee: Grantee) {
         let api = canonical_api(api);
         if self.0.get(&api).is_none() {
             self.0.insert(api.clone(), HashMap::new());
@@ -268,18 +293,33 @@ impl Policies {
         api: &str,
         grantees: &[Grantee],
     ) -> (Effect, Method, String, Grantee) {
-        for api in api_ancestors(api) {
-            let Some(methods) = self.0.get(&api) else {
+        let root = self
+            .0
+            .get("/")
+            .and_then(|methods| methods.get(&Method::Unspecified));
+        for who in grantees {
+            if matches!(who, Grantee::One(_))
+                && root.and_then(|rules| rules.get(&who.to_string()))
+                    == Some(&Rule::Explicit(Effect::Allow))
+            {
+                return (Effect::Allow, Method::Unspecified, "/".into(), who.clone());
+            }
+        }
+
+        for path in api_ancestors(api) {
+            let Some(methods) = self.0.get(&path) else {
                 continue;
             };
-
             for method in [Method::Specified(method.clone()), Method::Unspecified] {
                 let Some(index) = methods.get(&method) else {
                     continue;
                 };
                 for grantee in grantees {
-                    if let Some(effect) = index.get(&grantee.to_string()) {
-                        return (*effect, method, database_api(&api), grantee.clone());
+                    if let Some(entry) = index.get(&grantee.to_string()) {
+                        let effect = match *entry {
+                            Rule::Default(effect) | Rule::Explicit(effect) => effect,
+                        };
+                        return (effect, method, database_api(&path), grantee.clone());
                     }
                 }
             }

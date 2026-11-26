@@ -1135,3 +1135,38 @@ async fn review_approval_survives_reload_and_remains_revocable_and_identity_boun
         AuthResult::Reviewing(_)
     ));
 }
+
+#[tokio::test]
+async fn loaded_named_full_access_overrides_child_rules() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    AccessService::migrate(&db).await.unwrap();
+    db.execute_unprepared(
+        "INSERT INTO access_rules(method,api,effect,grantee_type,grantee,updated_at,created_at) VALUES
+         ('*','/','allow',0,'c.example',1,1),
+         ('GET','/denied','deny',0,'c.example',1,1),
+         ('GET','/review','review',4,'*?',1,1),
+         ('GET','/private','allow',0,'b.example',1,1),
+         ('GET','/public','allow',2,'**',1,1),
+         ('GET','/public/exception','deny',0,'b.example',1,1)"
+    ).await.unwrap();
+    let policies = AccessService::policies_from_db(&db, "owner.example")
+        .await
+        .unwrap();
+    for (who, path, expected) in [
+        ("c.example", "/denied/item", Effect::Allow),
+        ("c.example", "/review/item", Effect::Allow),
+        ("c.example", "/private/item", Effect::Allow),
+        ("c.example", "/elsewhere", Effect::Allow),
+        ("b.example", "/private/item", Effect::Allow),
+        ("other.example", "/private/item", Effect::Deny),
+        ("other.example", "/public/item", Effect::Allow),
+        ("other.example", "/public/exception", Effect::Deny),
+    ] {
+        let subjects = [Grantee::One(who.into()), Grantee::Named, Grantee::All];
+        assert_eq!(
+            policies.evaluate(&http::Method::GET, path, &subjects).0,
+            expected,
+            "{who} GET {path}"
+        );
+    }
+}

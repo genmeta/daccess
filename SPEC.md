@@ -58,7 +58,9 @@ Named／All 授权面向已验证具名身份或所有访问者，不依赖历�
 
 daccess 建库不写入默认 ACL。Pishoo 仅首次初始化写入 GET /std/contact allow **、GET /std/acl/status allow **、POST /std/contact allow **，并显式设置 GET /std/contact/list deny *? 以阻断父路径继承，以及 GET /std/acl/permissions 的公开发现规则；不预置 Profile／Workspace 等业务包权限。所有规则允许修改、拒绝、删除，重启不补回；本端发起核验真实所有者及所选授权写入权限，不能伪造 from 代发。
 
-其他 ACL 查询、写入、审批、管理员保护及策略优先级除下述审批扩展外沿用上游 0.1.1；见 UPSTREAM_SPEC.md 的相应算法说明，旧路径和旧 SubjectId 广泛 allow 行为以本文为准。
+显式授予单个具名身份的全方法根允许（`* /`）优先于所有子规则，包括该身份自身的拒绝与审批。匹配结果保留具名主体，仍校验既有主体绑定。撤销全权后立即恢复按最近路径、具体方法、主体匹配；其他身份和通配授权也按此顺序匹配。
+
+其他 ACL 查询、写入、审批和管理员保护除下述审批扩展外沿用上游 0.1.1；见 UPSTREAM_SPEC.md 的相应算法说明，旧路径和旧 SubjectId 广泛 allow 行为以本文为准。
 
 ## 业务请求触发审核
 
@@ -99,3 +101,5 @@ daccess 建库不写入默认 ACL。Pishoo 仅首次初始化写入 GET /std/con
 `GET /std/acl/review/list`，`GET /std/acl/status?id=ID`，`DELETE /std/acl/review?id=ID`。id 必须唯一且为正整数；PATCH /std/acl/review 的 body 使用上文必填的 remember 字段。状态查询继续绑定真实 Visitor 的名称和主体。旧对象路径不再注册，旧对象级授权不自动转换为固定入口管理权限。
 
 `/std/acl/permissions` 由宿主提供 GET/PUT/DELETE；安装与更新在同一事务中替换能力声明，已有 ACL 授权保持。
+
+通过具名 ACL 接口 PATCH 或 DELETE 时，可在 JSON 正文传入 `subject_id`。服务在写事务内核对同名联系人为 active 且主体字节匹配。校验失败返回 409，保留原规则。Workspace 的根授权操作使用联系人详情中的主体。
