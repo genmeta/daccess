@@ -47,6 +47,7 @@ pub(crate) struct AccessRuleByNameBody {
     method: String,
     api: String,
     effect: String,
+    subject_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +55,7 @@ pub(crate) struct AccessRuleByNameBody {
 pub(crate) struct DeleteRuleByNameBody {
     method: String,
     api: String,
+    subject_id: Option<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -282,6 +284,29 @@ impl AccessService {
         Ok(rules)
     }
 
+    // Match the contact displayed by the workspace within the rule write transaction.
+    async fn check_bound_contact(
+        db: &impl ConnectionTrait,
+        who: &Grantee,
+        subject: &str,
+    ) -> Result<(), DbErr> {
+        let Grantee::One(name) = who else {
+            return Err(DbErr::Type("expected a named contact".into()));
+        };
+        if db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT 1 FROM contacts WHERE name=? AND subject_id=? AND status=2",
+                [name.as_str().into(), subject.as_bytes().to_vec().into()],
+            ))
+            .await?
+            .is_none()
+        {
+            return Err(DbErr::RecordNotUpdated);
+        }
+        Ok(())
+    }
+
     pub async fn set_policy(
         &self,
         method: Method,
@@ -289,11 +314,27 @@ impl AccessService {
         effect: Effect,
         grantee: Grantee,
     ) -> Result<(), DbErr> {
+        self.set_policy_bound(method, api, effect, grantee, None)
+            .await
+    }
+
+    async fn set_policy_bound(
+        &self,
+        method: Method,
+        api: &str,
+        effect: Effect,
+        grantee: Grantee,
+        subject: Option<&str>,
+    ) -> Result<(), DbErr> {
         if !api.starts_with('/') {
             return Err(DbErr::Type(format!("invalid access API {api:?}")));
         }
         let mut policies = self.policies.write().await;
         let transaction = self.db.begin().await?;
+        if let Some(subject) = subject {
+            Self::check_bound_contact(&transaction, &grantee, subject).await?;
+        }
+
         if let Grantee::One(name) = &grantee
             && name != &self.owner_name
             && transaction
@@ -340,11 +381,25 @@ impl AccessService {
         api: &str,
         grantee: Grantee,
     ) -> Result<(), DbErr> {
+        self.remove_policy_bound(method, api, grantee, None).await
+    }
+
+    async fn remove_policy_bound(
+        &self,
+        method: Method,
+        api: &str,
+        grantee: Grantee,
+        subject: Option<&str>,
+    ) -> Result<(), DbErr> {
         if !api.starts_with('/') {
             return Err(DbErr::Type(format!("invalid access API {api:?}")));
         }
         let mut policies = self.policies.write().await;
         let transaction = self.db.begin().await?;
+        if let Some(subject) = subject {
+            Self::check_bound_contact(&transaction, &grantee, subject).await?;
+        }
+
         transaction
             .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
@@ -477,6 +532,7 @@ pub(crate) async fn set_by_api(
         body.method,
         body.effect,
         body.grantee,
+        None,
     )
     .await
 }
@@ -492,6 +548,7 @@ pub(crate) async fn set_by_name(
         body.method,
         body.effect,
         target.required()?,
+        body.subject_id.as_deref(),
     )
     .await
 }
@@ -502,13 +559,14 @@ async fn set_rule(
     method: String,
     effect: String,
     grantee: String,
+    subject: Option<&str>,
 ) -> Result<http::StatusCode, crate::api::ApiError> {
     let method = method.parse().map_err(crate::api::bad_request)?;
     let effect = effect.parse().map_err(crate::api::bad_request)?;
     let grantee = grantee.parse().map_err(crate::api::bad_request)?;
     state
         .service
-        .set_policy(method, api, effect, grantee)
+        .set_policy_bound(method, api, effect, grantee, subject)
         .await
         .map_err(crate::api::database)?;
     Ok(http::StatusCode::NO_CONTENT)
@@ -519,7 +577,14 @@ pub(crate) async fn delete_by_name(
     axum::extract::Query(target): axum::extract::Query<NameQuery>,
     axum::Json(body): axum::Json<DeleteRuleByNameBody>,
 ) -> Result<http::StatusCode, crate::api::ApiError> {
-    delete_rule(&state, &body.api, body.method, target.required()?).await
+    delete_rule(
+        &state,
+        &body.api,
+        body.method,
+        target.required()?,
+        body.subject_id.as_deref(),
+    )
+    .await
 }
 
 async fn delete_rule(
@@ -527,12 +592,13 @@ async fn delete_rule(
     api: &str,
     method: String,
     grantee: String,
+    subject: Option<&str>,
 ) -> Result<http::StatusCode, crate::api::ApiError> {
     let method = method.parse().map_err(crate::api::bad_request)?;
     let grantee = grantee.parse().map_err(crate::api::bad_request)?;
     state
         .service
-        .remove_policy(method, api, grantee)
+        .remove_policy_bound(method, api, grantee, subject)
         .await
         .map_err(crate::api::database)?;
     Ok(http::StatusCode::NO_CONTENT)
