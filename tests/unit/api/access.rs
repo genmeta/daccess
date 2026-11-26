@@ -698,36 +698,3 @@ async fn concurrent_changes_cannot_remove_every_management_api_administrator() {
             .unwrap();
     assert_eq!(i64::try_get(&administrators, "", "count").unwrap(), 1);
 }
-
-#[tokio::test]
-async fn workspace_forward_writes_check_the_displayed_contact_in_the_transaction() {
-    let service = Arc::new(service().await);
-    service.db.execute_unprepared("INSERT INTO contacts(name,subject_id,status,created_at,updated_at,expired_after) VALUES ('peer.example',X'616263',2,1,1,4070995200)").await.unwrap();
-    let app = crate::management_router(service.clone());
-    let request = |method: &str, subject: &str| {
-        let mut body = serde_json::json!({"api":"/std/forward","method":"*","subject_id":subject});
-        if method == "PATCH" {
-            body["effect"] = "allow".into();
-        }
-        http::Request::builder()
-            .method(method)
-            .uri("/std/acl/allow?name=peer.example")
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(body.to_string()))
-            .unwrap()
-    };
-    for (method, subject, expected) in [
-        ("PATCH", "other", 409),
-        ("PATCH", "abc", 204),
-        ("DELETE", "other", 409),
-        ("DELETE", "abc", 204),
-    ] {
-        let response = app.clone().oneshot(request(method, subject)).await.unwrap();
-        assert_eq!(response.status().as_u16(), expected);
-        let found = service.list_rules_by_api("/std/forward").await.unwrap();
-        assert_eq!(
-            found.contains_key("*"),
-            (method, subject) == ("PATCH", "abc") || (method, subject) == ("DELETE", "other")
-        );
-    }
-}

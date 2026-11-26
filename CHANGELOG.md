@@ -1,8 +1,6 @@
 # Changelog
 
-## [0.2.1] - Unreleased
-
-- Check the displayed active contact and subject in the ACL write transaction when a named grant or revocation supplies a subject ID.
+## [Unreleased]
 
 ## [0.2.0] - 2026-10-23
 
