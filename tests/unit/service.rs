@@ -1137,7 +1137,7 @@ async fn review_approval_survives_reload_and_remains_revocable_and_identity_boun
 }
 
 #[tokio::test]
-async fn loaded_named_full_access_overrides_child_rules() {
+async fn loaded_root_rule_respects_more_specific_rules() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     AccessService::migrate(&db).await.unwrap();
     db.execute_unprepared(
@@ -1153,9 +1153,9 @@ async fn loaded_named_full_access_overrides_child_rules() {
         .await
         .unwrap();
     for (who, path, expected) in [
-        ("c.example", "/denied/item", Effect::Allow),
-        ("c.example", "/review/item", Effect::Allow),
-        ("c.example", "/private/item", Effect::Allow),
+        ("c.example", "/denied/item", Effect::Deny),
+        ("c.example", "/review/item", Effect::Review),
+        ("c.example", "/private/item", Effect::Deny),
         ("c.example", "/elsewhere", Effect::Allow),
         ("b.example", "/private/item", Effect::Allow),
         ("other.example", "/private/item", Effect::Deny),

@@ -700,12 +700,12 @@ async fn concurrent_changes_cannot_remove_every_management_api_administrator() {
 }
 
 #[tokio::test]
-async fn workspace_root_writes_check_the_displayed_contact_in_the_transaction() {
+async fn workspace_forward_writes_check_the_displayed_contact_in_the_transaction() {
     let service = Arc::new(service().await);
     service.db.execute_unprepared("INSERT INTO contacts(name,subject_id,status,created_at,updated_at,expired_after) VALUES ('peer.example',X'616263',2,1,1,4070995200)").await.unwrap();
     let app = crate::management_router(service.clone());
     let request = |method: &str, subject: &str| {
-        let mut body = serde_json::json!({"api":"/","method":"*","subject_id":subject});
+        let mut body = serde_json::json!({"api":"/std/forward","method":"*","subject_id":subject});
         if method == "PATCH" {
             body["effect"] = "allow".into();
         }
@@ -724,7 +724,7 @@ async fn workspace_root_writes_check_the_displayed_contact_in_the_transaction() 
     ] {
         let response = app.clone().oneshot(request(method, subject)).await.unwrap();
         assert_eq!(response.status().as_u16(), expected);
-        let found = service.list_rules_by_api("/").await.unwrap();
+        let found = service.list_rules_by_api("/std/forward").await.unwrap();
         assert_eq!(
             found.contains_key("*"),
             (method, subject) == ("PATCH", "abc") || (method, subject) == ("DELETE", "other")
