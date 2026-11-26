@@ -152,14 +152,26 @@ impl AccessService {
             ))
             .await?;
         let mut policies = Policies::default();
-        policies.insert_defaults(Method::Unspecified, "/", owner_name);
+        policies.insert(Method::Unspecified, "/", Effect::Deny, Grantee::All);
+        policies.insert(
+            Method::Unspecified,
+            "/",
+            Effect::Allow,
+            Grantee::One(owner_name.to_owned()),
+        );
         let mut initialized = HashSet::new();
 
         for row in rows {
             let method = String::try_get(&row, "", "method")?.parse::<Method>()?;
             let api = String::try_get(&row, "", "api")?;
             if initialized.insert((method.clone(), api.clone())) {
-                policies.insert_defaults(method.clone(), &api, owner_name);
+                policies.insert(method.clone(), &api, Effect::Deny, Grantee::All);
+                policies.insert(
+                    method.clone(),
+                    &api,
+                    Effect::Allow,
+                    Grantee::One(owner_name.to_owned()),
+                );
             }
 
             let effect = String::try_get(&row, "", "effect")?.parse()?;
