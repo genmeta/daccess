@@ -182,7 +182,7 @@ cargo check
 ## pishoo 集成
 
 `daccess` 是独立的 Rust 库，以 `access_control` crate 提供 `AccessService` 和管理
-Router。pishoo 作为集成方，显式锁定依赖版本或 Git revision。
+Router。Pishoo 0.9.3-preview.1 的本地候选通过 `../daccess` 引用本仓源码。crate 清单版本为 0.2.0，已发布的同号 crate 早于 `auth_scoped` 和按资源寻址的 ACL 接口。复现本轮验收需使用两份相邻候选源码。后续独立发行须先取得可引用的新版本或包含这些修改的 Git revision，再更新宿主依赖与锁文件。
 
 pishoo 负责 profile 生命周期，为每个 profile 创建独立的 `AccessService` 和 SQLite
 数据库，在 DHTTP/mTLS 验证完成后构造 `Visitor`，并在同一个 Axum 进程中组合管理
@@ -195,7 +195,7 @@ Router、业务 Router 和访问控制中间件。
 Workspace 的前端开发、静态资源构建和浏览器 E2E 在其独立仓库进行；
 daccess 负责 Rust 库、协议文档、测试和当前数据库结构。
 
-管理对象使用 query：`/std/acl/access?api=/std/comm/message`、`/std/acl/allow?name=NAME`、`DELETE /std/acl/review?id=ID`。联系人不再提供 HTTP PUT；本端 POST 编排由宿主验证真实所有者后调用内部落库方法。
+新版规则管理使用 `/std/acl/rules/{grantee}/{method}/{resource...}`，审批与回执分别使用 `/std/acl/review/{id}` 和 `/std/acl/status/{id}`。Pishoo Contact 的具名 PUT 发起本机申请，具名 POST 接收对端申请。已发布客户端的 query 形式由宿主和相应服务的过渡入口处理。
 
 
 ## Test source layout

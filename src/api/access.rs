@@ -289,11 +289,38 @@ impl AccessService {
         effect: Effect,
         grantee: Grantee,
     ) -> Result<(), DbErr> {
+        self.set_bound_policy(method, api, effect, grantee, None)
+            .await
+    }
+
+    async fn set_bound_policy(
+        &self,
+        method: Method,
+        api: &str,
+        effect: Effect,
+        grantee: Grantee,
+        subject: Option<&str>,
+    ) -> Result<(), DbErr> {
         if !api.starts_with('/') {
             return Err(DbErr::Type(format!("invalid access API {api:?}")));
         }
         let mut policies = self.policies.write().await;
         let transaction = self.db.begin().await?;
+        if let Some(subject) = subject {
+            let Grantee::One(name) = &grantee else {
+                return Err(DbErr::Type("subject_id requires a named contact".into()));
+            };
+            let row = transaction
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT 1 FROM contacts WHERE name=? AND subject_id=? AND status=2",
+                    [name.as_str().into(), subject.as_bytes().to_vec().into()],
+                ))
+                .await?;
+            if row.is_none() {
+                return Err(DbErr::RecordNotUpdated);
+            }
+        }
         if let Grantee::One(name) = &grantee
             && name != &self.owner_name
             && transaction
@@ -541,3 +568,133 @@ async fn delete_rule(
 #[cfg(test)]
 #[path = "../../tests/unit/api/access.rs"]
 mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleUpdate {
+    effect: String,
+    subject_id: Option<String>,
+}
+
+pub(crate) async fn rules(
+    state: axum::extract::State<crate::api::ApiState>,
+) -> Result<axum::Json<RulesByNameTree>, crate::api::ApiError> {
+    Ok(axum::Json(
+        state
+            .service
+            .list_all_rules_by_name()
+            .await
+            .map_err(crate::api::database)?,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct SourceQuery {
+    include: Option<String>,
+    source: Option<String>,
+}
+
+pub(crate) async fn grantee_rules(
+    state: axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    options: axum::extract::Query<SourceQuery>,
+    query: axum::extract::Query<PageQuery<Sort>>,
+) -> Result<axum::Json<serde_json::Value>, crate::api::ApiError> {
+    let mut page = list_rules_by_name(
+        state.clone(),
+        axum::extract::Query(NameQuery {
+            name: Some(name.clone()),
+        }),
+        query,
+    )
+    .await?;
+    if let Some(include) = &options.include {
+        if include != "sources" {
+            return Err(crate::api::bad_request("unknown rules include"));
+        }
+        let db = state.service.database();
+        let exists = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT 1 FROM sqlite_master WHERE name='communication_grant'",
+            ))
+            .await
+            .map_err(crate::api::database)?
+            .is_some();
+        let mut sources = Vec::new();
+        if exists {
+            for row in db.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"SELECT source_id,method,pattern,effect,subject FROM communication_grant WHERE grantee=? ORDER BY source_id,method,pattern",[name.into()])).await.map_err(crate::api::database)?{
+                let source=row.try_get::<String>("","source_id").map_err(crate::api::database)?;
+                let method=row.try_get::<String>("","method").map_err(crate::api::database)?;
+                let path=row.try_get::<String>("","pattern").map_err(crate::api::database)?;
+                let effect=row.try_get::<String>("","effect").map_err(crate::api::database)?;
+                let subject=row.try_get::<Option<Vec<u8>>>("","subject").map_err(crate::api::database)?;
+                sources.push(serde_json::json!({"source":source,"method":method,"path":path,"effect":effect,"subject_id":subject.map(|v|String::from_utf8_lossy(&v).into_owned())}));
+            }
+        }
+        page.0["sources"] = sources.into();
+    }
+    Ok(page)
+}
+
+fn rule_address(
+    grantee: &str,
+    method: &str,
+    path: &str,
+) -> Result<(Grantee, Method, String), crate::api::ApiError> {
+    let resource = path.splitn(7, '/').nth(6).unwrap_or("");
+    if resource.contains("//") || resource.split('/').any(|p| matches!(p, "." | "..")) {
+        return Err(crate::api::bad_request("invalid resource"));
+    }
+    Ok((
+        grantee.parse().map_err(crate::api::bad_request)?,
+        method.parse().map_err(crate::api::bad_request)?,
+        format!("/{resource}"),
+    ))
+}
+
+pub(crate) async fn update_rule(
+    axum::extract::State(state): axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(params): axum::extract::Path<std::collections::HashMap<String, String>>,
+    uri: http::Uri,
+    axum::Json(rule): axum::Json<RuleUpdate>,
+) -> Result<http::StatusCode, crate::api::ApiError> {
+    let (grantee, method, path) = rule_address(&params["grantee"], &params["method"], uri.path())?;
+    state
+        .service
+        .set_bound_policy(
+            method,
+            &path,
+            rule.effect.parse().map_err(crate::api::bad_request)?,
+            grantee,
+            rule.subject_id.as_deref(),
+        )
+        .await
+        .map_err(crate::api::database)?;
+    Ok(http::StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn remove_rule(
+    axum::extract::State(state): axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(params): axum::extract::Path<std::collections::HashMap<String, String>>,
+    uri: http::Uri,
+    options: axum::extract::Query<SourceQuery>,
+) -> Result<http::StatusCode, crate::api::ApiError> {
+    let (grantee, method, path) = rule_address(&params["grantee"], &params["method"], uri.path())?;
+    if let Some(source) = &options.source {
+        let path = path.replace("%7B", "{").replace("%7D", "}");
+        let changed=state.service.database().execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "DELETE FROM communication_grant WHERE source_id=? AND grantee=? AND method=? AND pattern=?",
+            [source.as_str().into(),grantee.to_string().into(),method.to_string().into(),path.into()])).await.map_err(crate::api::database)?.rows_affected();
+        if changed == 0 {
+            return Err((http::StatusCode::NOT_FOUND, "grant source not found".into()));
+        }
+        return Ok(http::StatusCode::NO_CONTENT);
+    }
+    state
+        .service
+        .remove_policy(method, &path, grantee)
+        .await
+        .map_err(crate::api::database)?;
+    Ok(http::StatusCode::NO_CONTENT)
+}

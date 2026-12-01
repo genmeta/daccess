@@ -184,8 +184,6 @@ async fn query_targets_reject_ambiguous_or_missing_values_and_old_routes_are_rem
         "/std/acl/access/std/comm/message",
         "/std/acl/allow/alice",
         "/std/acl/reviews",
-        "/std/acl/status/1",
-        "/std/acl/review/1",
     ] {
         assert_eq!(
             app.clone()
@@ -321,3 +319,6 @@ async fn management_router_exposes_contact_rule_and_review_endpoints() {
         http::StatusCode::OK
     );
 }
+
+#[path = "api/resource_rules.rs"]
+mod resource_rules;

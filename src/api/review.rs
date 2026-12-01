@@ -471,3 +471,109 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/unit/api/review_expiry.rs"]
 mod expiry_tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Decision {
+    #[serde(default = "persistent_kind")]
+    kind: String,
+    action: String,
+    remember: bool,
+}
+
+pub(crate) async fn decide_resource(
+    state: axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    visitor: Option<axum::Extension<Visitor>>,
+    axum::Json(body): axum::Json<Decision>,
+) -> Result<http::StatusCode, crate::api::ApiError> {
+    if id <= 0 {
+        return Err(crate::api::bad_request("id must be positive"));
+    }
+    if body.remember {
+        let visitor = visitor.ok_or((
+            http::StatusCode::FORBIDDEN,
+            "authenticated rule manager required".into(),
+        ))?;
+        let (grantee, method, path) = if body.kind == "live" {
+            let pending = state
+                .service
+                .reviews
+                .pending()
+                .into_iter()
+                .find(|r| r.id == id as u64)
+                .ok_or((
+                    http::StatusCode::NOT_FOUND,
+                    "pending review not found".into(),
+                ))?;
+            (
+                pending.target.visitor,
+                pending.target.method.to_string(),
+                pending.target.api,
+            )
+        } else {
+            let row = state
+                .service
+                .database()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT visitor,method,api FROM access_reviews WHERE id=?",
+                    [id.into()],
+                ))
+                .await
+                .map_err(crate::api::database)?
+                .ok_or((http::StatusCode::NOT_FOUND, "review not found".into()))?;
+            (
+                row.try_get::<String>("", "visitor")
+                    .map_err(crate::api::database)?,
+                row.try_get::<String>("", "method")
+                    .map_err(crate::api::database)?,
+                row.try_get::<String>("", "api")
+                    .map_err(crate::api::database)?,
+            )
+        };
+        let headers = crate::Headers {
+            method: http::Method::PUT,
+            path: format!("/std/acl/rules/{grantee}/{method}{path}")
+                .trim_end_matches('/')
+                .into(),
+            fields: Default::default(),
+        };
+        if !matches!(
+            state
+                .service
+                .auth(headers, Some(visitor.name()), Some(visitor.subject_id()))
+                .await
+                .map_err(crate::api::database)?,
+            crate::AuthResult::Allowed
+        ) {
+            return Err((
+                http::StatusCode::FORBIDDEN,
+                "remembering a decision requires rule write access".into(),
+            ));
+        }
+    }
+    decide(
+        state,
+        axum::Json(ReviewDecisionBody {
+            id,
+            kind: body.kind,
+            action: body.action,
+            remember: body.remember,
+        }),
+    )
+    .await
+}
+pub(crate) async fn delete_resource(
+    state: axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<http::StatusCode, crate::api::ApiError> {
+    delete(state, axum::extract::Query(ReviewQuery { id })).await
+}
+pub(crate) async fn status_resource(
+    state: axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    visitor: Option<axum::Extension<Visitor>>,
+) -> Result<axum::Json<ReviewStatusBody>, crate::api::ApiError> {
+    status(state, axum::extract::Query(ReviewQuery { id }), visitor).await
+}
