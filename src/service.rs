@@ -189,6 +189,18 @@ impl AccessService {
         name: Option<&str>,
         subject_id: Option<&SubjectId>,
     ) -> Result<AuthResult, DbErr> {
+        self.auth_scoped(headers, name, subject_id, None).await
+    }
+
+    /// Apply a host-resolved operation grant to this request. Reviews and subject
+    /// bindings still use the real method, resource, and authenticated visitor.
+    pub async fn auth_scoped(
+        &self,
+        headers: Headers,
+        name: Option<&str>,
+        subject_id: Option<&SubjectId>,
+        decision: Option<(Effect, Grantee)>,
+    ) -> Result<AuthResult, DbErr> {
         let mode = crate::ReviewMode::from_headers(&headers.fields)?;
         if name.is_some() != subject_id.is_some() {
             return Err(DbErr::Type(String::from(
@@ -213,8 +225,15 @@ impl AccessService {
         };
         // Keep registration and policy evaluation atomic with respect to a review decision.
         let policies = self.policies.read().await;
-        let (policy_effect, policy_method, policy_api, policy_grantee) =
-            policies.evaluate(&headers.method, &api, &grantees);
+        let (policy_effect, policy_method, policy_api, policy_grantee) = match decision {
+            Some((effect, grantee)) => (
+                effect,
+                Method::Specified(headers.method.clone()),
+                api.clone(),
+                grantee,
+            ),
+            None => policies.evaluate(&headers.method, &api, &grantees),
+        };
         let subject_changed = match (name, subject_id) {
             (Some(name), Some(subject_id)) => self
                 .contacts
