@@ -576,65 +576,65 @@ pub(crate) struct RuleUpdate {
     subject_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct RulesFilter {
+    grantee: Option<String>,
+    api: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RuleEntry {
+    grantee: String,
+    method: String,
+    api: String,
+    effect: String,
+    subject_id: Option<String>,
+}
+
 pub(crate) async fn rules(
     state: axum::extract::State<crate::api::ApiState>,
-) -> Result<axum::Json<RulesByNameTree>, crate::api::ApiError> {
-    Ok(axum::Json(
-        state
-            .service
-            .list_all_rules_by_name()
-            .await
-            .map_err(crate::api::database)?,
-    ))
+    axum::extract::Query(filter): axum::extract::Query<RulesFilter>,
+    axum::extract::Query(pagination): axum::extract::Query<PageQuery<Sort>>,
+) -> Result<axum::Json<Page<Vec<RuleEntry>>>, crate::api::ApiError> {
+    let grantee = NameQuery { name: filter.grantee }.validated()?;
+    let api = ApiQuery { api: filter.api }.validated()?.map(|api| database_api(&api));
+    let pagination = pagination.pagination();
+    let (offset, limit) = pagination.offset_limit()?;
+    let tx = state.service.db.begin().await.map_err(crate::api::database)?;
+    let total = tx.query_one_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "SELECT count(*) AS total FROM access_rules WHERE (?1 IS NULL OR grantee=?1) AND (?2 IS NULL OR api=?2)",
+        [grantee.clone().into(), api.clone().into()],
+    )).await.map_err(crate::api::database)?
+        .ok_or_else(|| crate::api::internal("rule count missing"))?;
+    let rows = tx.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "SELECT r.grantee,r.method,r.api,r.effect,c.subject_id
+         FROM access_rules r LEFT JOIN contacts c ON r.grantee_type=0 AND r.grantee=c.name
+         WHERE (?1 IS NULL OR r.grantee=?1) AND (?2 IS NULL OR r.api=?2)
+         ORDER BY r.grantee,r.api,r.method LIMIT ?3 OFFSET ?4",
+        [grantee.into(), api.into(), limit.into(), offset.into()],
+    )).await.map_err(crate::api::database)?;
+    let rules = rows.into_iter().map(|row| {
+        let subject = row.try_get::<Option<Vec<u8>>>("", "subject_id")?
+            .map(crate::SubjectId::new).transpose()
+            .map_err(|_| DbErr::Type("invalid policy subject".into()))?;
+        Ok(RuleEntry {
+            grantee: row.try_get("", "grantee")?,
+            method: row.try_get("", "method")?,
+            api: row.try_get("", "api")?,
+            effect: row.try_get("", "effect")?,
+            subject_id: subject.as_ref().map(super::contact::contact_subject_id_text),
+        })
+    }).collect::<Result<Vec<_>, DbErr>>().map_err(crate::api::database)?;
+    let total = total.try_get::<i64>("", "total").map_err(crate::api::database)?;
+    tx.commit().await.map_err(crate::api::database)?;
+    Ok(axum::Json(Page::new(rules, total as u64, pagination)))
 }
 
 #[derive(Deserialize, Default)]
 pub(crate) struct SourceQuery {
-    include: Option<String>,
     source: Option<String>,
-}
-
-pub(crate) async fn grantee_rules(
-    state: axum::extract::State<crate::api::ApiState>,
-    axum::extract::Path(name): axum::extract::Path<String>,
-    options: axum::extract::Query<SourceQuery>,
-    query: axum::extract::Query<PageQuery<Sort>>,
-) -> Result<axum::Json<serde_json::Value>, crate::api::ApiError> {
-    let mut page = list_rules_by_name(
-        state.clone(),
-        axum::extract::Query(NameQuery {
-            name: Some(name.clone()),
-        }),
-        query,
-    )
-    .await?;
-    if let Some(include) = &options.include {
-        if include != "sources" {
-            return Err(crate::api::bad_request("unknown rules include"));
-        }
-        let db = state.service.database();
-        let exists = db
-            .query_one_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT 1 FROM sqlite_master WHERE name='communication_grant'",
-            ))
-            .await
-            .map_err(crate::api::database)?
-            .is_some();
-        let mut sources = Vec::new();
-        if exists {
-            for row in db.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"SELECT source_id,method,pattern,effect,subject FROM communication_grant WHERE grantee=? ORDER BY source_id,method,pattern",[name.into()])).await.map_err(crate::api::database)?{
-                let source=row.try_get::<String>("","source_id").map_err(crate::api::database)?;
-                let method=row.try_get::<String>("","method").map_err(crate::api::database)?;
-                let path=row.try_get::<String>("","pattern").map_err(crate::api::database)?;
-                let effect=row.try_get::<String>("","effect").map_err(crate::api::database)?;
-                let subject=row.try_get::<Option<Vec<u8>>>("","subject").map_err(crate::api::database)?;
-                sources.push(serde_json::json!({"source":source,"method":method,"path":path,"effect":effect,"subject_id":subject.map(|v|String::from_utf8_lossy(&v).into_owned())}));
-            }
-        }
-        page.0["sources"] = sources.into();
-    }
-    Ok(page)
 }
 
 fn rule_address(

@@ -87,7 +87,7 @@ impl From<PendingReview> for PendingReviewResponse {
         Self {
             status: "pending_review",
             review_id,
-            status_url: format!("/std/acl/status?id={review_id}"),
+            status_url: format!("/std/acl/review/{review_id}"),
         }
     }
 }

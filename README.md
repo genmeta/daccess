@@ -21,7 +21,7 @@
 
 完整的数据模型、状态机和 HTTP API 定义见 [SPEC.md](SPEC.md)。
 
-`feat/contact-acl-v2` 分支包含尚未发布的统一联系人 API 与 schema v3；已发布 `0.1.1` 的历史协议保存在 [UPSTREAM_SPEC.md](UPSTREAM_SPEC.md)。Pishoo 固定使用本分支的具体 Git 提交；共享开发时可临时使用同级本地 path 依赖同步修改和验证。
+0.3.0 沿用 schema v3，提供按资源寻址的 ACL 管理和受托请求准入。0.1.1 的历史协议见 [UPSTREAM_SPEC.md](UPSTREAM_SPEC.md)。
 
 ## 接入步骤
 
@@ -29,11 +29,11 @@
 
 ```toml
 [dependencies]
-access_control = { package = "daccess", version = "0.1.1", git = "https://github.com/genmeta/daccess.git", branch = "feat/contact-acl-v2" }
+access_control = { package = "daccess", version = "0.3.0" }
 ```
 
 发布包名为 `daccess`，Rust 库名保留 `access_control`。首次发布和 CI 认证说明见
-[RELEASING.md](RELEASING.md)。分支依赖的具体提交由承载应用的 `Cargo.lock` 固定。
+[RELEASING.md](RELEASING.md)。承载应用使用 `Cargo.lock` 固定制品。
 
 ### 1. 为 profile 创建 AccessService
 
@@ -182,7 +182,7 @@ cargo check
 ## pishoo 集成
 
 `daccess` 是独立的 Rust 库，以 `access_control` crate 提供 `AccessService` 和管理
-Router。Pishoo 0.9.3-preview.1 的本地候选通过 `../daccess` 引用本仓源码。crate 清单版本为 0.2.0，已发布的同号 crate 早于 `auth_scoped` 和按资源寻址的 ACL 接口。复现本轮验收需使用两份相邻候选源码。后续独立发行须先取得可引用的新版本或包含这些修改的 Git revision，再更新宿主依赖与锁文件。
+Router。Pishoo 的管理员授权和资源路径版本需要 daccess 0.3.0 的 `auth_scoped` 和规则管理接口。联调时可使用相邻的候选源码，正式构建按锁定的 crate 验证。
 
 pishoo 负责 profile 生命周期，为每个 profile 创建独立的 `AccessService` 和 SQLite
 数据库，在 DHTTP/mTLS 验证完成后构造 `Visitor`，并在同一个 Axum 进程中组合管理

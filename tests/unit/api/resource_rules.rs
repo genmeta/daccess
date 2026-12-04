@@ -52,8 +52,11 @@ async fn resource_rules_use_the_path_and_bind_an_existing_named_contact() {
     let tree: serde_json::Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
-        tree["peer.example"]["/std/comm/message/owner~%23dev/history"]["allow"],
-        serde_json::json!(["GET"])
+        tree["items"],
+        serde_json::json!([{
+            "grantee":"peer.example","method":"GET","api":"/std/comm/message/owner~%23dev/history",
+            "effect":"allow","subject_id":"aa"
+        }])
     );
     assert_eq!(
         app.oneshot(call("DELETE", url, "")).await.unwrap().status(),

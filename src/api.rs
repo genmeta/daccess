@@ -20,7 +20,6 @@ pub(crate) struct ApiState {
 pub fn router(service: Arc<AccessService>) -> Router {
     Router::new()
         .route("/std/acl/rules", get(access::rules))
-        .route("/std/acl/rules/{grantee}", get(access::grantee_rules))
         .route(
             "/std/acl/rules/{grantee}/{method}",
             axum::routing::put(access::update_rule).delete(access::remove_rule),
@@ -31,9 +30,8 @@ pub fn router(service: Arc<AccessService>) -> Router {
         )
         .route(
             "/std/acl/review/{id}",
-            axum::routing::patch(review::decide_resource).delete(review::delete_resource),
+            get(review::status_resource).patch(review::decide_resource).delete(review::delete_resource),
         )
-        .route("/std/acl/status/{id}", get(review::status_resource))
         .route("/std/contact/list", get(contact::list))
         .route(
             "/std/contact",

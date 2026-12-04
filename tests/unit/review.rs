@@ -49,7 +49,7 @@ fn pending_response_points_to_the_acl_managed_status_resource() {
     assert_eq!(
         serde_json::to_value(response).unwrap(),
         serde_json::json!({
-            "status": "pending_review", "review_id": 12, "status_url": "/std/acl/status?id=12",
+            "status": "pending_review", "review_id": 12, "status_url": "/std/acl/review/12",
         })
     );
 }

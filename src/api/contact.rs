@@ -1406,7 +1406,7 @@ fn validate_granted_access(access: GrantedAccess) -> Result<GrantedAccess, crate
     normalize_granted_access(&access).map_err(crate::api::database)
 }
 
-fn contact_subject_id_text(subject_id: &SubjectId) -> String {
+pub(super) fn contact_subject_id_text(subject_id: &SubjectId) -> String {
     match std::str::from_utf8(subject_id.as_bytes()) {
         Ok(text) if !text.chars().any(char::is_control) => text.to_owned(),
         _ => {

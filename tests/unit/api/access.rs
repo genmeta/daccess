@@ -698,3 +698,27 @@ async fn concurrent_changes_cannot_remove_every_management_api_administrator() {
             .unwrap();
     assert_eq!(i64::try_get(&administrators, "", "count").unwrap(), 1);
 }
+
+#[tokio::test]
+async fn rules_share_one_paginated_collection_and_filter_by_object_or_path() {
+    let service = service().await;
+    for (path, grantee) in [("/images", Grantee::Named), ("/images", Grantee::Anony), ("/notes", Grantee::Named)] {
+        service.set_policy(Method::Specified(http::Method::GET), path, Effect::Allow, grantee).await.unwrap();
+    }
+    let router = crate::api::router(Arc::new(service));
+    for (query,total,object,path) in [
+        ("api=%2Fimages&page=2&page_size=1", 2, "?", "/images"),
+        ("grantee=%2A%2A&page=2&page_size=1", 2, "**", "/notes"),
+    ] {
+        let res = router.clone().oneshot(http::Request::builder()
+            .uri(format!("/std/acl/rules?{query}")).body(axum::body::Body::empty()).unwrap())
+            .await.unwrap();
+        assert_eq!(res.status(), http::StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["total"], total);
+        assert_eq!(body["items"], serde_json::json!([
+            {"grantee":object,"api":path,"method":"GET","effect":"allow","subject_id":null}
+        ]));
+    }
+}
