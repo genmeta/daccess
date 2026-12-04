@@ -465,134 +465,115 @@ pub(crate) async fn decide(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use sea_orm::{ConnectionTrait, Database};
-    use tower::ServiceExt;
-
-    use super::*;
-    use crate::SubjectId;
-
-    async fn service() -> AccessService {
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        db.execute_unprepared(include_str!("../migrations/0.sql"))
-            .await
-            .unwrap();
-        AccessService::migrate(&db).await.unwrap();
-        AccessService::new(db, "owner.example")
-    }
-
-    #[tokio::test]
-    async fn lists_and_decides_a_persistent_review() {
-        let service = service().await;
-        service.db.execute_unprepared("INSERT INTO access_reviews (request_id, visitor, visitor_sid, method, api, stage, reason, expired_after, updated_at, created_at) VALUES ('r1', 'alice.example', X'01', 'GET', '/api', 0, 'review', 4070995200, 4070908800, 4070908800)").await.unwrap();
-        let (total, reviews) = service.pending_persistent_reviews(0, 20).await.unwrap();
-        assert_eq!(total, 1);
-        let id = match &reviews[0] {
-            ReviewRecord::Persistent { id, .. } => *id,
-        };
-        service
-            .decide_review(id, Action::Allow, true)
-            .await
-            .unwrap();
-        assert_eq!(
-            service.pending_persistent_reviews(0, 20).await.unwrap().0,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn status_is_scoped_to_the_original_visitor_identity() {
-        let service = Arc::new(service().await);
-        service.db.execute_unprepared("INSERT INTO access_reviews (request_id, visitor, visitor_sid, method, api, stage, reason, expired_after, updated_at, created_at) VALUES ('r1', 'alice.example', X'01', 'GET', '/api', 1, 'review', 4070995200, 4070908800, 4070908800)").await.unwrap();
-        let app = crate::api::router(service.clone());
-        let request = http::Request::builder()
-            .uri("/std/acl/status?id=1")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let denied = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(denied.status(), http::StatusCode::FORBIDDEN);
-
-        let mut request = http::Request::builder()
-            .uri("/std/acl/status?id=1")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        request
-            .extensions_mut()
-            .insert(Visitor::new("alice.example", SubjectId::new([1]).unwrap()));
-        let allowed = app.oneshot(request).await.unwrap();
-        assert_eq!(allowed.status(), http::StatusCode::OK);
-    }
-}
+#[path = "../../tests/unit/api/review.rs"]
+mod tests;
 
 #[cfg(test)]
-mod expiry_tests {
-    use axum::body::Body;
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
+#[path = "../../tests/unit/api/review_expiry.rs"]
+mod expiry_tests;
 
-    use super::*;
-    #[tokio::test]
-    async fn expired_reviews_are_queryable_and_only_expired_pending_records_can_be_deleted() {
-        let service = std::sync::Arc::new(
-            AccessService::load_from_db(
-                "sqlite::memory:",
-                "owner.example",
-                &crate::SubjectId::new(b"owner".to_vec()).unwrap(),
-            )
-            .await
-            .unwrap(),
-        );
-        let time = Utc::now().timestamp();
-        service.database().execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "INSERT INTO access_reviews(id,request_id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at) VALUES(1,'expired','alice',?,'GET','/private',3,'expired',?,?,?),(2,'pending','alice',?,'GET','/private',0,'pending',?,?,?),(3,'decided','alice',?,'GET','/private',1,'decided',?,?,?)",
-            vec![b"alice".to_vec().into(),(time-1).into(),(time-30).into(),(time-30).into(),b"alice".to_vec().into(),(time+30).into(),time.into(),time.into(),b"alice".to_vec().into(),(time-1).into(),(time-30).into(),(time-30).into()])).await.unwrap();
-        let app = crate::api::router(service);
-        let response = app
-            .clone()
-            .oneshot(
-                http::Request::builder()
-                    .uri("/std/acl/review/list?status=expired")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let value: serde_json::Value =
-            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(value["total"], 1);
-        assert_eq!(value["items"][0]["id"], 1);
-        assert_eq!(value["items"][0]["requested_at"], time - 30);
-        for (id, status) in [(2, 404), (3, 404), (1, 204), (1, 404)] {
-            assert_eq!(
-                app.clone()
-                    .oneshot(
-                        http::Request::builder()
-                            .method("DELETE")
-                            .uri(format!("/std/acl/review?id={id}"))
-                            .body(Body::empty())
-                            .unwrap()
-                    )
-                    .await
-                    .unwrap()
-                    .status(),
-                status
-            );
-        }
-        assert_eq!(
-            app.oneshot(
-                http::Request::builder()
-                    .uri("/std/acl/review/list?status=other")
-                    .body(Body::empty())
-                    .unwrap()
-            )
-            .await
-            .unwrap()
-            .status(),
-            400
-        );
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Decision {
+    #[serde(default = "persistent_kind")]
+    kind: String,
+    action: String,
+    remember: bool,
+}
+
+pub(crate) async fn decide_resource(
+    state: axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    visitor: Option<axum::Extension<Visitor>>,
+    axum::Json(body): axum::Json<Decision>,
+) -> Result<http::StatusCode, crate::api::ApiError> {
+    if id <= 0 {
+        return Err(crate::api::bad_request("id must be positive"));
     }
+    if body.remember {
+        let visitor = visitor.ok_or((
+            http::StatusCode::FORBIDDEN,
+            "authenticated rule manager required".into(),
+        ))?;
+        let (grantee, method, path) = if body.kind == "live" {
+            let pending = state
+                .service
+                .reviews
+                .pending()
+                .into_iter()
+                .find(|r| r.id == id as u64)
+                .ok_or((
+                    http::StatusCode::NOT_FOUND,
+                    "pending review not found".into(),
+                ))?;
+            (
+                pending.target.visitor,
+                pending.target.method.to_string(),
+                pending.target.api,
+            )
+        } else {
+            let row = state
+                .service
+                .database()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT visitor,method,api FROM access_reviews WHERE id=?",
+                    [id.into()],
+                ))
+                .await
+                .map_err(crate::api::database)?
+                .ok_or((http::StatusCode::NOT_FOUND, "review not found".into()))?;
+            (
+                row.try_get::<String>("", "visitor")
+                    .map_err(crate::api::database)?,
+                row.try_get::<String>("", "method")
+                    .map_err(crate::api::database)?,
+                row.try_get::<String>("", "api")
+                    .map_err(crate::api::database)?,
+            )
+        };
+        let headers = crate::Headers {
+            method: http::Method::PUT,
+            path: format!("/std/acl/rules/{grantee}/{method}{path}")
+                .trim_end_matches('/')
+                .into(),
+            fields: Default::default(),
+        };
+        if !matches!(
+            state
+                .service
+                .auth(headers, Some(visitor.name()), Some(visitor.subject_id()))
+                .await
+                .map_err(crate::api::database)?,
+            crate::AuthResult::Allowed
+        ) {
+            return Err((
+                http::StatusCode::FORBIDDEN,
+                "remembering a decision requires rule write access".into(),
+            ));
+        }
+    }
+    decide(
+        state,
+        axum::Json(ReviewDecisionBody {
+            id,
+            kind: body.kind,
+            action: body.action,
+            remember: body.remember,
+        }),
+    )
+    .await
+}
+pub(crate) async fn delete_resource(
+    state: axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<http::StatusCode, crate::api::ApiError> {
+    delete(state, axum::extract::Query(ReviewQuery { id })).await
+}
+pub(crate) async fn status_resource(
+    state: axum::extract::State<crate::api::ApiState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    visitor: Option<axum::Extension<Visitor>>,
+) -> Result<axum::Json<ReviewStatusBody>, crate::api::ApiError> {
+    status(state, axum::extract::Query(ReviewQuery { id }), visitor).await
 }
