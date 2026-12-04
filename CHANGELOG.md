@@ -1,6 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] — release candidate
+
+- Migrate to schema v4 with name-keyed contacts and subject-bound access rules. Contact decisions store the relationship and selected rules in one transaction.
+- Expose policy rules at `/std/acl/rules` and `/std/acl/rules/{grantee}/{method}/{resource...}`. A named rule write can bind the contact’s verified subject within its write transaction.
+- Use `/std/acl/review/{id}` for decisions and the authenticated applicant’s status. Remembering a resource decision requires permission to write the corresponding rule.
+- The host can supply a scope-checked grant to `AccessService::auth_scoped`. Review records, one-use approvals and subject checks retain the real caller, method and resource.
 
 ## [0.2.0] - 2026-10-23
 
