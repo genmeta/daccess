@@ -21,7 +21,7 @@
 
 完整的数据模型、状态机和 HTTP API 定义见 [SPEC.md](SPEC.md)。
 
-0.3.0 沿用 schema v3，提供按资源寻址的 ACL 管理和受托请求准入。0.1.1 的历史协议见 [UPSTREAM_SPEC.md](UPSTREAM_SPEC.md)。
+0.3.0 使用 schema v4。联系人按名字保存，授权及可选主体绑定统一写入 access_rules，持久审批按身份、方法和资源核验。0.1.1 的历史协议见 [UPSTREAM_SPEC.md](UPSTREAM_SPEC.md)。
 
 ## 接入步骤
 

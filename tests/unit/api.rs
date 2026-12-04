@@ -12,6 +12,7 @@ async fn outbound_contact_record_is_internal_retryable_and_never_grants_access()
         include_str!("../../src/service/sql/migrations/v1_add_application_receipts.sql"),
         include_str!("../../src/service/sql/migrations/v2_update_contact_lifecycle.sql"),
         include_str!("../../src/service/sql/migrations/v3_add_review_decisions.sql"),
+        include_str!("../../src/service/sql/migrations/v4_consolidate_access.sql"),
     ] {
         db.execute_unprepared(migration).await.unwrap();
     }
@@ -25,7 +26,6 @@ async fn outbound_contact_record_is_internal_retryable_and_never_grants_access()
         offers: serde_json::from_value(serde_json::json!({"/private":{"allow":["GET"]}})).unwrap(),
         created_at: 1893455900,
         updated_at: 1893456000,
-        expired_after: 1893715200,
     };
     service
         .record_outbound_contact(draft.clone())
@@ -83,10 +83,16 @@ async fn outbound_contact_record_is_internal_retryable_and_never_grants_access()
         .delete_contacts(&["alice.example".into()])
         .await
         .unwrap();
-    let mut stale = draft;
-    stale.created_at = 0;
-    assert!(service.record_outbound_contact(stale).await.is_err());
     assert!(service.find_contact_by_name("alice.example").await.is_err());
+    service.record_outbound_contact(draft).await.unwrap();
+    assert_eq!(
+        service
+            .find_contact_by_name("alice.example")
+            .await
+            .unwrap()
+            .status,
+        0
+    );
     let response = router(service)
         .oneshot(
             http::Request::builder()
@@ -224,6 +230,7 @@ async fn management_router_exposes_contact_rule_and_review_endpoints() {
         include_str!("../../src/service/sql/migrations/v1_add_application_receipts.sql"),
         include_str!("../../src/service/sql/migrations/v2_update_contact_lifecycle.sql"),
         include_str!("../../src/service/sql/migrations/v3_add_review_decisions.sql"),
+        include_str!("../../src/service/sql/migrations/v4_consolidate_access.sql"),
     ] {
         db.execute_unprepared(migration).await.unwrap();
     }
@@ -256,22 +263,16 @@ async fn management_router_exposes_contact_rule_and_review_endpoints() {
         );
     }
 
-    let mut create = http::Request::builder()
-            .method(http::Method::POST)
-            .uri("/std/contact")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(r#"{"from":"alice.example","to":"owner.example","application_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","description":"Alice","requested_access":{},"offers":{}}"#))
-            .unwrap();
-    create.extensions_mut().insert(crate::Visitor::new(
-        "alice.example",
-        crate::SubjectId::new(b"01".to_vec()).unwrap(),
-    ));
-    let created = app.clone().oneshot(create).await.unwrap();
-    assert_eq!(created.status(), http::StatusCode::CREATED);
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(receipt["status"], "pending");
-
+    let response = app
+        .clone()
+        .oneshot(
+            http::Request::post("/std/contact")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::METHOD_NOT_ALLOWED);
     let response = app
         .clone()
         .oneshot(
@@ -285,13 +286,7 @@ async fn management_router_exposes_contact_rule_and_review_endpoints() {
     assert_eq!(response.status(), http::StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(listed["items"][0]["id"].as_i64().unwrap() > 0);
-    assert_eq!(listed["items"][0]["incoming"], true);
-    assert!(
-        std::str::from_utf8(&body)
-            .unwrap()
-            .contains("alice.example")
-    );
+    assert_eq!(listed["items"], serde_json::json!([]));
     assert_eq!(
         app.clone()
             .oneshot(

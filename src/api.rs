@@ -30,13 +30,14 @@ pub fn router(service: Arc<AccessService>) -> Router {
         )
         .route(
             "/std/acl/review/{id}",
-            get(review::status_resource).patch(review::decide_resource).delete(review::delete_resource),
+            get(review::status_resource)
+                .patch(review::decide_resource)
+                .delete(review::delete_resource),
         )
         .route("/std/contact/list", get(contact::list))
         .route(
             "/std/contact",
             get(contact::get)
-                .post(contact::create)
                 .patch(contact::patch)
                 .delete(contact::delete),
         )

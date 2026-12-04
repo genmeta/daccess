@@ -12,7 +12,7 @@ async fn resource_rules_use_the_path_and_bind_an_existing_named_contact() {
         .await
         .unwrap(),
     );
-    service.database().execute_unprepared("INSERT INTO contacts(name,subject_id,status,created_at,updated_at,expired_after) VALUES('peer.example',X'6161',2,1,2,3)").await.unwrap();
+    service.database().execute_unprepared("INSERT INTO contacts(name,subject_id,status,created_at,updated_at) VALUES('peer.example',X'6161',2,1,2)").await.unwrap();
     let app = router(service);
     let call = |method: &str, path: &str, body: &str| {
         http::Request::builder()

@@ -1,48 +1,5 @@
-use std::fmt::Write as _;
-
-use serde::Serialize;
-use sha2::{Digest, Sha256};
-
 use crate::SubjectId;
-
-/// A server-internal, deterministic identifier for a reviewed request.
-///
-/// It is never accepted from an HTTP caller. The request ID only deduplicates a
-/// pending review and binds a later business-request retry to the same verified
-/// identity and request metadata.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct RequestId(String);
-
-impl RequestId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn for_request(headers: &Headers, visitor: &str, subject_id: &SubjectId) -> Self {
-        let mut digest = Sha256::new();
-        digest.update(b"dhttp/request-id/1\0");
-        let path = crate::policy::database_api(headers.path.split('?').next().unwrap_or("/"));
-        for value in [
-            headers.method.as_str().as_bytes(),
-            path.as_bytes(),
-            visitor.as_bytes(),
-            subject_id.as_bytes(),
-        ] {
-            update_digest(&mut digest, value);
-        }
-
-        let mut request_id = String::with_capacity(64);
-        for byte in digest.finalize() {
-            write!(request_id, "{byte:02x}").expect("writing to String cannot fail");
-        }
-        Self(request_id)
-    }
-}
-
-fn update_digest(digest: &mut Sha256, value: &[u8]) {
-    digest.update((value.len() as u64).to_be_bytes());
-    digest.update(value);
-}
+use serde::Serialize;
 
 #[derive(Clone, Debug)]
 pub struct Headers {

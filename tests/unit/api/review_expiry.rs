@@ -16,7 +16,7 @@ async fn expired_reviews_are_queryable_and_only_expired_pending_records_can_be_d
     );
     let time = Utc::now().timestamp();
     service.database().execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "INSERT INTO access_reviews(id,request_id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at) VALUES(1,'expired','alice',?,'GET','/private',3,'expired',?,?,?),(2,'pending','alice',?,'GET','/private',0,'pending',?,?,?),(3,'decided','alice',?,'GET','/private',1,'decided',?,?,?)",
+            "INSERT INTO access_reviews(id,visitor,visitor_sid,method,api,stage,reason,expired_after,created_at,updated_at) VALUES(1,'alice',?,'GET','/private',3,'expired',?,?,?),(2,'alice',?,'GET','/private',0,'pending',?,?,?),(3,'alice',?,'GET','/private',1,'decided',?,?,?)",
             vec![b"alice".to_vec().into(),(time-1).into(),(time-30).into(),(time-30).into(),b"alice".to_vec().into(),(time+30).into(),time.into(),time.into(),b"alice".to_vec().into(),(time-1).into(),(time-30).into(),(time-30).into()])).await.unwrap();
     let app = crate::api::router(service);
     let response = app

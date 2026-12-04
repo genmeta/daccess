@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use crate::{
     Effect, Grantee, Headers, Method, PendingReview, Policies, ReviewStatus, SubjectId,
     policy::{PolicyError, database_api},
-    review::{LiveReviews, RequestId},
+    review::LiveReviews,
 };
 
 pub struct AccessService {
@@ -22,13 +22,14 @@ pub struct AccessService {
 }
 
 impl AccessService {
-    const MIGRATIONS: [&'static str; 4] = [
+    const MIGRATIONS: [&'static str; 5] = [
         include_str!("service/sql/schema.sql"),
         include_str!("service/sql/migrations/v1_add_application_receipts.sql"),
         include_str!("service/sql/migrations/v2_update_contact_lifecycle.sql"),
         include_str!("service/sql/migrations/v3_add_review_decisions.sql"),
+        include_str!("service/sql/migrations/v4_consolidate_access.sql"),
     ];
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
 
     pub fn new(db: DatabaseConnection, owner_name: impl Into<String>) -> Self {
         Self {
@@ -60,6 +61,22 @@ impl AccessService {
             .is_some();
 
         if !module_exists {
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "PRAGMA user_version",
+                ))
+                .await?
+                .ok_or_else(|| DbErr::Type("missing access database version".into()))?;
+            let version: i64 = row.try_get("", "user_version")?;
+            if version == i64::from(Self::VERSION) {
+                return Ok(());
+            }
+            if version != 0 {
+                return Err(DbErr::Type(format!(
+                    "unsupported access database version {version}"
+                )));
+            }
             let transaction = db.begin().await?;
             if transaction
                 .query_one_raw(Statement::from_string(
@@ -85,7 +102,7 @@ impl AccessService {
             .await?
             .ok_or_else(|| DbErr::Type(String::from("module table is empty")))?;
         let version = i64::try_get(&module, "", "version")?;
-        if !(0..=i64::from(Self::VERSION)).contains(&version) {
+        if !(0..i64::from(Self::VERSION)).contains(&version) {
             return Err(DbErr::Type(format!(
                 "unsupported access database version {version}"
             )));
@@ -95,13 +112,15 @@ impl AccessService {
             transaction
                 .execute_unprepared(Self::MIGRATIONS[next as usize])
                 .await?;
-            transaction
-                .execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "UPDATE module SET version = ? WHERE module_name = 'access'",
-                    [next.into()],
-                ))
-                .await?;
+            if next < i64::from(Self::VERSION) {
+                transaction
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE module SET version = ? WHERE module_name = 'access'",
+                        [next.into()],
+                    ))
+                    .await?;
+            }
             transaction.commit().await?;
         }
         Ok(())
@@ -115,7 +134,7 @@ impl AccessService {
         let contact_rows = db
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
-                "SELECT name, subject_id FROM contacts ORDER BY id ASC",
+                "SELECT name,subject_id FROM contacts WHERE status!=6 AND subject_id IS NOT NULL",
             ))
             .await?;
         let mut contacts = Trie::new();
@@ -147,8 +166,8 @@ impl AccessService {
         let rows = db
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
-                "SELECT method, api, effect, grantee_type, grantee \
-                 FROM access_rules ORDER BY id ASC",
+                "SELECT method,api,effect,grantee FROM access_rules
+                 WHERE instr(api,'{')=0 ORDER BY api,method,grantee",
             ))
             .await?;
         let mut policies = Policies::default();
@@ -175,8 +194,7 @@ impl AccessService {
             }
 
             let effect = String::try_get(&row, "", "effect")?.parse()?;
-            let grantee_type = i32::try_get(&row, "", "grantee_type")?;
-            let grantee = Grantee::try_from((grantee_type, String::try_get(&row, "", "grantee")?))?;
+            let grantee = String::try_get(&row, "", "grantee")?.parse::<Grantee>()?;
             policies.insert(method, &api, effect, grantee);
         }
 
@@ -225,6 +243,7 @@ impl AccessService {
         };
         // Keep registration and policy evaluation atomic with respect to a review decision.
         let policies = self.policies.read().await;
+        let host_resolved = decision.is_some();
         let (policy_effect, policy_method, policy_api, policy_grantee) = match decision {
             Some((effect, grantee)) => (
                 effect,
@@ -234,6 +253,24 @@ impl AccessService {
             ),
             None => policies.evaluate(&headers.method, &api, &grantees),
         };
+        if !host_resolved
+            && let (Grantee::One(grantee), Some(subject)) = (&policy_grantee, subject_id)
+        {
+            let row = self.db.query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT grantee_subject FROM access_rules WHERE grantee=? AND method=? AND api=?",
+                [grantee.as_str().into(), policy_method.to_string().into(), policy_api.as_str().into()],
+            )).await?;
+            if let Some(row) = row {
+                let bound: Option<Vec<u8>> = row.try_get("", "grantee_subject")?;
+                if bound
+                    .as_deref()
+                    .is_some_and(|expected| expected != subject.as_bytes())
+                {
+                    return Ok(AuthResult::Denied);
+                }
+            }
+        }
         let subject_changed = match (name, subject_id) {
             (Some(name), Some(subject_id)) => self
                 .contacts
@@ -281,16 +318,8 @@ impl AccessService {
                 reason,
             )));
         }
-        let request_id = RequestId::for_request(&headers, visitor, visitor_sid);
         let id = self
-            .persistent_review(
-                visitor,
-                visitor_sid,
-                request_id.as_str(),
-                headers.method.as_str(),
-                &api,
-                &reason,
-            )
+            .persistent_review(visitor, visitor_sid, headers.method.as_str(), &api, &reason)
             .await?;
         Ok(AuthResult::Reviewing(PendingReview::new(id)))
     }
@@ -299,7 +328,6 @@ impl AccessService {
         &self,
         visitor: &str,
         visitor_sid: &SubjectId,
-        request_id: &str,
         method: &str,
         api: &str,
         reason: &str,
@@ -312,8 +340,8 @@ impl AccessService {
         )).await?;
         let row = self.db.query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "INSERT INTO access_reviews(request_id,visitor,visitor_sid,method,api,stage,reason,expired_after,updated_at,created_at) VALUES(?,?,?,?,?,0,?,CAST(strftime('%s','now','+1 day') AS INTEGER),CAST(strftime('%s','now') AS INTEGER),CAST(strftime('%s','now') AS INTEGER)) ON CONFLICT(visitor,visitor_sid,method,api) WHERE stage=0 DO UPDATE SET reason=excluded.reason RETURNING id",
-            [request_id.into(),visitor.into(),visitor_sid.as_bytes().to_vec().into(),method.into(),api.into(),reason.into()],
+            "INSERT INTO access_reviews(visitor,visitor_sid,method,api,stage,reason,expired_after,updated_at,created_at) VALUES(?,?,?,?,0,?,CAST(strftime('%s','now','+1 day') AS INTEGER),CAST(strftime('%s','now') AS INTEGER),CAST(strftime('%s','now') AS INTEGER)) ON CONFLICT(visitor,visitor_sid,method,api) WHERE stage=0 DO UPDATE SET reason=excluded.reason RETURNING id",
+            [visitor.into(),visitor_sid.as_bytes().to_vec().into(),method.into(),api.into(),reason.into()],
         )).await?.ok_or_else(|| DbErr::RecordNotInserted)?;
         row.try_get("", "id")
     }

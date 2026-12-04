@@ -85,7 +85,7 @@ impl AccessService {
         let rows = db
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
-                "SELECT method, api, effect, grantee_type, grantee FROM access_rules \
+                "SELECT method, api, effect, grantee FROM access_rules \
                  WHERE api = '/std/acl' OR api LIKE '/std/acl/%'",
             ))
             .await?;
@@ -94,12 +94,13 @@ impl AccessService {
             let method = String::try_get(&row, "", "method")?;
             let api = String::try_get(&row, "", "api")?;
             let effect = String::try_get(&row, "", "effect")?.parse::<Effect>()?;
-            let grantee_type = i32::try_get(&row, "", "grantee_type")?;
-            let grantee = String::try_get(&row, "", "grantee")?;
+            let grantee = String::try_get(&row, "", "grantee")?.parse::<Grantee>()?;
             let scope = scopes.entry((method, api)).or_default();
-            if grantee_type == 0 && grantee == owner_name {
+            if matches!(&grantee, Grantee::One(name) if name == owner_name) {
                 scope.0 = Some(effect);
-            } else if effect == Effect::Allow && matches!(grantee_type, 0 | 1) {
+            } else if effect == Effect::Allow
+                && matches!(grantee, Grantee::One(_) | Grantee::Group { .. })
+            {
                 scope.1 = true;
             }
         }
@@ -350,10 +351,11 @@ impl AccessService {
                 .await?;
         }
         transaction.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            r#"INSERT INTO access_rules (method, api, effect, grantee_type, grantee, updated_at, created_at)
-               VALUES (?, ?, ?, ?, ?, CAST(strftime('%s', 'now') AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER))
-               ON CONFLICT(grantee, method, api) DO UPDATE SET effect = excluded.effect, grantee_type = excluded.grantee_type, updated_at = excluded.updated_at"#,
-            [method_value.into(), api_value.into(), effect.as_str().into(), grantee.key().into(), grantee.to_string().into()])).await?;
+            r#"INSERT INTO access_rules (method,api,effect,grantee_subject,grantee,updated_at,created_at)
+               VALUES (?,?,?,?,?,unixepoch(),unixepoch())
+               ON CONFLICT(grantee,method,api) DO UPDATE SET effect=excluded.effect,
+               grantee_subject=coalesce(excluded.grantee_subject,access_rules.grantee_subject),updated_at=excluded.updated_at"#,
+            [method_value.into(), api_value.into(), effect.as_str().into(), subject.map(|s|s.as_bytes().to_vec()).into(), grantee.to_string().into()])).await?;
         Self::validate_management_administrators(&transaction, &self.owner_name).await?;
         let next_policies = Self::policies_from_db(&transaction, &self.owner_name).await?;
         transaction.commit().await?;
@@ -596,45 +598,63 @@ pub(crate) async fn rules(
     axum::extract::Query(filter): axum::extract::Query<RulesFilter>,
     axum::extract::Query(pagination): axum::extract::Query<PageQuery<Sort>>,
 ) -> Result<axum::Json<Page<Vec<RuleEntry>>>, crate::api::ApiError> {
-    let grantee = NameQuery { name: filter.grantee }.validated()?;
-    let api = ApiQuery { api: filter.api }.validated()?.map(|api| database_api(&api));
+    let grantee = NameQuery {
+        name: filter.grantee,
+    }
+    .validated()?;
+    let api = ApiQuery { api: filter.api }
+        .validated()?
+        .map(|api| database_api(&api));
     let pagination = pagination.pagination();
     let (offset, limit) = pagination.offset_limit()?;
-    let tx = state.service.db.begin().await.map_err(crate::api::database)?;
+    let tx = state
+        .service
+        .db
+        .begin()
+        .await
+        .map_err(crate::api::database)?;
     let total = tx.query_one_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "SELECT count(*) AS total FROM access_rules WHERE (?1 IS NULL OR grantee=?1) AND (?2 IS NULL OR api=?2)",
         [grantee.clone().into(), api.clone().into()],
     )).await.map_err(crate::api::database)?
         .ok_or_else(|| crate::api::internal("rule count missing"))?;
-    let rows = tx.query_all_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "SELECT r.grantee,r.method,r.api,r.effect,c.subject_id
-         FROM access_rules r LEFT JOIN contacts c ON r.grantee_type=0 AND r.grantee=c.name
+    let rows = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT r.grantee,r.method,r.api,r.effect,r.grantee_subject AS subject_id
+         FROM access_rules r
          WHERE (?1 IS NULL OR r.grantee=?1) AND (?2 IS NULL OR r.api=?2)
          ORDER BY r.grantee,r.api,r.method LIMIT ?3 OFFSET ?4",
-        [grantee.into(), api.into(), limit.into(), offset.into()],
-    )).await.map_err(crate::api::database)?;
-    let rules = rows.into_iter().map(|row| {
-        let subject = row.try_get::<Option<Vec<u8>>>("", "subject_id")?
-            .map(crate::SubjectId::new).transpose()
-            .map_err(|_| DbErr::Type("invalid policy subject".into()))?;
-        Ok(RuleEntry {
-            grantee: row.try_get("", "grantee")?,
-            method: row.try_get("", "method")?,
-            api: row.try_get("", "api")?,
-            effect: row.try_get("", "effect")?,
-            subject_id: subject.as_ref().map(super::contact::contact_subject_id_text),
+            [grantee.into(), api.into(), limit.into(), offset.into()],
+        ))
+        .await
+        .map_err(crate::api::database)?;
+    let rules = rows
+        .into_iter()
+        .map(|row| {
+            let subject = row
+                .try_get::<Option<Vec<u8>>>("", "subject_id")?
+                .map(crate::SubjectId::new)
+                .transpose()
+                .map_err(|_| DbErr::Type("invalid policy subject".into()))?;
+            Ok(RuleEntry {
+                grantee: row.try_get("", "grantee")?,
+                method: row.try_get("", "method")?,
+                api: row.try_get("", "api")?,
+                effect: row.try_get("", "effect")?,
+                subject_id: subject
+                    .as_ref()
+                    .map(super::contact::contact_subject_id_text),
+            })
         })
-    }).collect::<Result<Vec<_>, DbErr>>().map_err(crate::api::database)?;
-    let total = total.try_get::<i64>("", "total").map_err(crate::api::database)?;
+        .collect::<Result<Vec<_>, DbErr>>()
+        .map_err(crate::api::database)?;
+    let total = total
+        .try_get::<i64>("", "total")
+        .map_err(crate::api::database)?;
     tx.commit().await.map_err(crate::api::database)?;
     Ok(axum::Json(Page::new(rules, total as u64, pagination)))
-}
-
-#[derive(Deserialize, Default)]
-pub(crate) struct SourceQuery {
-    source: Option<String>,
 }
 
 fn rule_address(
@@ -649,7 +669,9 @@ fn rule_address(
     Ok((
         grantee.parse().map_err(crate::api::bad_request)?,
         method.parse().map_err(crate::api::bad_request)?,
-        format!("/{resource}"),
+        format!("/{resource}")
+            .replace("%7B", "{")
+            .replace("%7D", "}"),
     ))
 }
 
@@ -678,18 +700,10 @@ pub(crate) async fn remove_rule(
     axum::extract::State(state): axum::extract::State<crate::api::ApiState>,
     axum::extract::Path(params): axum::extract::Path<std::collections::HashMap<String, String>>,
     uri: http::Uri,
-    options: axum::extract::Query<SourceQuery>,
 ) -> Result<http::StatusCode, crate::api::ApiError> {
     let (grantee, method, path) = rule_address(&params["grantee"], &params["method"], uri.path())?;
-    if let Some(source) = &options.source {
-        let path = path.replace("%7B", "{").replace("%7D", "}");
-        let changed=state.service.database().execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "DELETE FROM communication_grant WHERE source_id=? AND grantee=? AND method=? AND pattern=?",
-            [source.as_str().into(),grantee.to_string().into(),method.to_string().into(),path.into()])).await.map_err(crate::api::database)?.rows_affected();
-        if changed == 0 {
-            return Err((http::StatusCode::NOT_FOUND, "grant source not found".into()));
-        }
-        return Ok(http::StatusCode::NO_CONTENT);
+    if uri.query().is_some() {
+        return Err(crate::api::bad_request("unexpected rule query"));
     }
     state
         .service

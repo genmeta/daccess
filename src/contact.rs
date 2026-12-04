@@ -57,6 +57,8 @@ pub enum ContactStatus {
     Transfered = 3,
     Expired = 4,
     Blocked = 5,
+    Deleted = 6,
+    Denied = 7,
 }
 
 impl TryFrom<i32> for ContactStatus {
@@ -69,6 +71,8 @@ impl TryFrom<i32> for ContactStatus {
             3 => Ok(Self::Transfered),
             4 => Ok(Self::Expired),
             5 => Ok(Self::Blocked),
+            6 => Ok(Self::Deleted),
+            7 => Ok(Self::Denied),
             _ => Err(()),
         }
     }

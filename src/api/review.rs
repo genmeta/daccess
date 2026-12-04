@@ -174,7 +174,7 @@ impl AccessService {
             // A lasting exact rule needs an identity binding, not an accepted friendship.
             transaction.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
-                "INSERT INTO contacts(name,subject_id,status,expired_after,updated_at,created_at) VALUES(?,?,?,CAST(strftime('%s','now','+7 days') AS INTEGER),CAST(strftime('%s','now') AS INTEGER),CAST(strftime('%s','now') AS INTEGER))",
+                "INSERT INTO contacts(name,subject_id,status,updated_at,created_at) VALUES(?,?,?,unixepoch(),unixepoch()) ON CONFLICT(name) DO UPDATE SET subject_id=excluded.subject_id,status=excluded.status,updated_at=max(contacts.updated_at+1,excluded.updated_at),created_at=excluded.created_at WHERE contacts.status=6",
                 [target.visitor.as_str().into(),target.subject_id.as_bytes().to_vec().into(),(ContactStatus::Pending as i32).into()],
             )).await?;
         }
@@ -219,12 +219,13 @@ impl AccessService {
         } else {
             Effect::Deny
         };
-        super::contact::upsert_exact_rule(
+        super::contact::upsert_contact_rule(
             &transaction,
             &target.visitor,
             &target.method.parse()?,
             &target.api,
             effect,
+            Some(&target.subject_id),
         )
         .await?;
         Self::validate_management_administrators(&transaction, &self.owner_name).await?;

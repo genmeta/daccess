@@ -8,14 +8,7 @@ use super::*;
 
 async fn service() -> AccessService {
     let db = Database::connect("sqlite::memory:").await.unwrap();
-    db.execute_unprepared(include_str!("../../../src/service/sql/schema.sql"))
-        .await
-        .unwrap();
-    db.execute_unprepared(include_str!(
-        "../../../src/service/sql/migrations/v1_add_application_receipts.sql"
-    ))
-    .await
-    .unwrap();
+    AccessService::migrate(&db).await.unwrap();
     AccessService::new(db, "owner.example")
 }
 
@@ -336,8 +329,8 @@ async fn http_lists_all_allow_rules_by_grantee_and_api() {
         .db
         .execute_unprepared(
             "INSERT INTO contacts \
-                 (name, subject_id, status, expired_after, updated_at, created_at) \
-                 VALUES ('alice.smith~', X'01', 2, 100, 1, 1)",
+                 (name, subject_id, status, updated_at, created_at) \
+                 VALUES ('alice.smith~', X'01', 2, 1, 1)",
         )
         .await
         .unwrap();
@@ -391,8 +384,8 @@ async fn http_lists_one_contacts_rules_by_api_page() {
         .db
         .execute_unprepared(
             "INSERT INTO contacts \
-                 (name, subject_id, status, expired_after, updated_at, created_at) \
-                 VALUES ('alice.smith~', X'01', 2, 100, 1, 1)",
+                 (name, subject_id, status, updated_at, created_at) \
+                 VALUES ('alice.smith~', X'01', 2, 1, 1)",
         )
         .await
         .unwrap();
@@ -460,9 +453,9 @@ async fn management_apis_always_keep_one_named_or_group_administrator() {
         .db
         .execute_unprepared(
             r#"INSERT INTO contacts
-                   (name, subject_id, status, expired_after, updated_at, created_at)
-                   VALUES ('alice.example', X'01', 2, 100, 1, 1),
-                          ('bob.example', X'02', 2, 100, 1, 1)"#,
+                   (name, subject_id, status, updated_at, created_at)
+                   VALUES ('alice.example', X'01', 2, 1, 1),
+                          ('bob.example', X'02', 2, 1, 1)"#,
         )
         .await
         .unwrap();
@@ -515,8 +508,9 @@ async fn management_apis_always_keep_one_named_or_group_administrator() {
     );
     let delete_business_administrator = http::Request::builder()
         .method(http::Method::DELETE)
-        .uri("/std/contact?name=bob.example")
-        .body(axum::body::Body::empty())
+        .uri("/std/contact")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"names":["bob.example"]}"#))
         .unwrap();
     assert_eq!(
         app.clone()
@@ -593,8 +587,9 @@ async fn management_apis_always_keep_one_named_or_group_administrator() {
     );
     let delete_contact = http::Request::builder()
         .method(http::Method::DELETE)
-        .uri("/std/contact?name=alice.example")
-        .body(axum::body::Body::empty())
+        .uri("/std/contact")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"names":["alice.example"]}"#))
         .unwrap();
     assert_eq!(
         app.clone().oneshot(delete_contact).await.unwrap().status(),
@@ -650,9 +645,9 @@ async fn concurrent_changes_cannot_remove_every_management_api_administrator() {
         .db
         .execute_unprepared(
             r#"INSERT INTO contacts
-                   (name, subject_id, status, expired_after, updated_at, created_at)
-                   VALUES ('alice.example', X'01', 2, 100, 1, 1),
-                          ('bob.example', X'02', 2, 100, 1, 1)"#,
+                   (name, subject_id, status, updated_at, created_at)
+                   VALUES ('alice.example', X'01', 2, 1, 1),
+                          ('bob.example', X'02', 2, 1, 1)"#,
         )
         .await
         .unwrap();
@@ -691,7 +686,7 @@ async fn concurrent_changes_cannot_remove_every_management_api_administrator() {
             .db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
-                "SELECT COUNT(*) AS count FROM access_rules WHERE method = 'GET' AND api = '/std/acl' AND effect = 'allow' AND grantee_type IN (0, 1)",
+                "SELECT COUNT(*) AS count FROM access_rules WHERE method = 'GET' AND api = '/std/acl' AND effect = 'allow' AND grantee NOT IN ('*?', '**', '*')",
             ))
             .await
             .unwrap()
@@ -702,23 +697,45 @@ async fn concurrent_changes_cannot_remove_every_management_api_administrator() {
 #[tokio::test]
 async fn rules_share_one_paginated_collection_and_filter_by_object_or_path() {
     let service = service().await;
-    for (path, grantee) in [("/images", Grantee::Named), ("/images", Grantee::Anony), ("/notes", Grantee::Named)] {
-        service.set_policy(Method::Specified(http::Method::GET), path, Effect::Allow, grantee).await.unwrap();
+    for (path, grantee) in [
+        ("/images", Grantee::Named),
+        ("/images", Grantee::Anony),
+        ("/notes", Grantee::Named),
+    ] {
+        service
+            .set_policy(
+                Method::Specified(http::Method::GET),
+                path,
+                Effect::Allow,
+                grantee,
+            )
+            .await
+            .unwrap();
     }
     let router = crate::api::router(Arc::new(service));
-    for (query,total,object,path) in [
+    for (query, total, object, path) in [
         ("api=%2Fimages&page=2&page_size=1", 2, "?", "/images"),
         ("grantee=%2A%2A&page=2&page_size=1", 2, "**", "/notes"),
     ] {
-        let res = router.clone().oneshot(http::Request::builder()
-            .uri(format!("/std/acl/rules?{query}")).body(axum::body::Body::empty()).unwrap())
-            .await.unwrap();
+        let res = router
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri(format!("/std/acl/rules?{query}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(res.status(), http::StatusCode::OK);
-        let body: serde_json::Value = serde_json::from_slice(
-            &res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["total"], total);
-        assert_eq!(body["items"], serde_json::json!([
-            {"grantee":object,"api":path,"method":"GET","effect":"allow","subject_id":null}
-        ]));
+        assert_eq!(
+            body["items"],
+            serde_json::json!([
+                {"grantee":object,"api":path,"method":"GET","effect":"allow","subject_id":null}
+            ])
+        );
     }
 }

@@ -76,7 +76,7 @@ async fn old_post_rules_and_approvals_never_authorize_message_put() {
             .unwrap(),
         AuthResult::Denied
     ));
-    service.db.execute_unprepared("INSERT INTO access_reviews(request_id,visitor,visitor_sid,method,api,stage,reason,expired_after,updated_at,created_at) VALUES('old-post','alice.example',X'616c696365','POST','/std/comm/message',0,'old request',4070995200,1,1)").await.unwrap();
+    service.db.execute_unprepared("INSERT INTO access_reviews(visitor,visitor_sid,method,api,stage,reason,expired_after,updated_at,created_at) VALUES('alice.example',X'616c696365','POST','/std/comm/message',0,'old request',4070995200,1,1)").await.unwrap();
     service
         .decide_review(1, crate::Action::Allow, true)
         .await
@@ -234,25 +234,25 @@ async fn schema_accepts_a_64_byte_subject_id_and_rejects_a_longer_one() {
     let too_long = "30".repeat(65);
 
     service
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO contacts
+                   (name, subject_id, status, updated_at, created_at)
+                   VALUES ('owner-hash.example', X'{owner_hash}', 0, 1767225600, 1767225600)"#
+        ))
+        .await
+        .unwrap();
+    assert!(
+        service
             .db
             .execute_unprepared(&format!(
                 r#"INSERT INTO contacts
-                   (name, subject_id, status, expired_after, updated_at, created_at)
-                   VALUES ('owner-hash.example', X'{owner_hash}', 0, 1767484800, 1767225600, 1767225600)"#
+                       (name, subject_id, status, updated_at, created_at)
+                       VALUES ('too-long.example', X'{too_long}', 0, 1767225600, 1767225600)"#
             ))
             .await
-            .unwrap();
-    assert!(
-            service
-                .db
-                .execute_unprepared(&format!(
-                    r#"INSERT INTO contacts
-                       (name, subject_id, status, expired_after, updated_at, created_at)
-                       VALUES ('too-long.example', X'{too_long}', 0, 1767484800, 1767225600, 1767225600)"#
-                ))
-                .await
-                .is_err()
-        );
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -262,15 +262,15 @@ async fn schema_stores_timestamps_as_integers() {
         .db
         .execute_unprepared(
             r#"INSERT INTO contacts
-                   (name, subject_id, status, expired_after, updated_at, created_at)
-                   VALUES ('timestamp.example', X'01', 0, 1767484800, 1767225600, 1767225600);
+                   (name, subject_id, status, updated_at, created_at)
+                   VALUES ('timestamp.example', X'01', 0, 1767225600, 1767225600);
                    INSERT INTO access_rules
-                   (method, api, effect, grantee_type, grantee, updated_at, created_at)
-                   VALUES ('GET', '/', 'allow', 0, 'timestamp.example', 1767225600, 1767225600);
+                   (method, api, effect, grantee, updated_at, created_at)
+                   VALUES ('GET', '/', 'allow', 'timestamp.example', 1767225600, 1767225600);
                    INSERT INTO access_reviews
-                   (request_id, visitor, visitor_sid, method, api, stage, reason,
+                   (visitor, visitor_sid, method, api, stage, reason,
                     expired_after, updated_at, created_at)
-                   VALUES ('timestamp-review', 'timestamp.example', X'01', 'GET', '/', 0,
+                   VALUES ('timestamp.example', X'01', 'GET', '/', 0,
                            'timestamp storage test', 1767312000, 1767225600, 1767225600)"#,
         )
         .await
@@ -280,7 +280,6 @@ async fn schema_stores_timestamps_as_integers() {
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 r#"SELECT
-                       typeof(expired_after) AS contact_expired_after_type,
                        typeof(updated_at) AS contact_updated_at_type,
                        typeof(created_at) AS contact_created_at_type,
                        (SELECT typeof(updated_at) FROM access_rules LIMIT 1) AS rule_updated_at_type,
@@ -294,7 +293,6 @@ async fn schema_stores_timestamps_as_integers() {
             .unwrap()
             .unwrap();
     for column in [
-        "contact_expired_after_type",
         "contact_updated_at_type",
         "contact_created_at_type",
         "rule_updated_at_type",
@@ -318,7 +316,7 @@ async fn schema_stores_timestamps_as_integers() {
         service
             .db
             .execute_unprepared(
-                "UPDATE contacts SET expired_after = '2026-01-04' WHERE name = 'timestamp.example'"
+                "UPDATE contacts SET created_at = '2026-01-04' WHERE name = 'timestamp.example'"
             )
             .await
             .is_err()
@@ -334,17 +332,16 @@ async fn load_from_db_initializes_a_fresh_database() {
     )
     .await
     .unwrap();
-    let module = service
+    let layout = service
         .db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
-            "SELECT version FROM module",
+            "PRAGMA user_version",
         ))
         .await
         .unwrap()
         .unwrap();
-
-    assert_eq!(i64::try_get(&module, "", "version").unwrap(), 3);
+    assert_eq!(i64::try_get(&layout, "", "user_version").unwrap(), 4);
     let columns = service
         .db
         .query_all_raw(Statement::from_string(
@@ -354,7 +351,7 @@ async fn load_from_db_initializes_a_fresh_database() {
         .await
         .unwrap();
     assert!(
-        columns
+        !columns
             .iter()
             .any(|row| String::try_get(row, "", "name").unwrap() == "request_id")
     );
@@ -437,6 +434,7 @@ async fn load_builds_defaults_then_applies_database_rules() {
     .await
     .unwrap();
 
+    AccessService::migrate(&db).await.unwrap();
     let service = AccessService::load(db, "me.example", &SubjectId::new([1]).unwrap())
         .await
         .unwrap();
@@ -548,6 +546,7 @@ async fn removing_last_explicit_scope_rule_restores_parent_defaults() {
     )
     .await
     .unwrap();
+    AccessService::migrate(&db).await.unwrap();
     let subject_id = SubjectId::new([1]).unwrap();
     let service = AccessService::load(db, "me.example", &subject_id)
         .await
@@ -747,7 +746,7 @@ async fn auth_uses_the_longest_api_path_with_a_matching_method() {
 #[tokio::test]
 async fn auth_changes_allow_to_review_when_subject_id_changed() {
     let service = service().await;
-    service.db.execute_unprepared("INSERT INTO contacts(name,subject_id,class,description,status,expired_after,created_at,updated_at) VALUES('alice.example',X'01','','',2,4070995200,1,1)").await.unwrap();
+    service.db.execute_unprepared("INSERT INTO contacts(name,subject_id,class,description,status,created_at,updated_at) VALUES('alice.example',X'01','','',2,1,1)").await.unwrap();
     service
         .contacts
         .write()
@@ -841,11 +840,6 @@ async fn identical_review_requests_reuse_one_persistent_record() {
         .unwrap();
 
     let request_headers = headers(http::Method::POST, "/deploy/task");
-    let request_id = RequestId::for_request(
-        &request_headers,
-        "alice.example",
-        &SubjectId::new([1]).unwrap(),
-    );
     let result = service
         .auth(
             request_headers,
@@ -863,17 +857,13 @@ async fn identical_review_requests_reuse_one_persistent_record() {
         .db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
-            "SELECT id, request_id, visitor, visitor_sid, method, api, stage, reason \
+            "SELECT id, visitor, visitor_sid, method, api, stage, reason \
                  FROM access_reviews",
         ))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(i64::try_get(&row, "", "id").unwrap(), review_id);
-    assert_eq!(
-        String::try_get(&row, "", "request_id").unwrap(),
-        request_id.as_str()
-    );
     assert_eq!(
         String::try_get(&row, "", "visitor").unwrap(),
         "alice.example"
@@ -928,24 +918,19 @@ async fn old_review_decisions_cannot_authorize_without_an_acl_rule() {
         .await
         .unwrap();
     let request_headers = headers(http::Method::POST, "/deploy");
-    let request_id = RequestId::for_request(
-        &request_headers,
-        "alice.example",
-        &SubjectId::new([1]).unwrap(),
-    );
     service
         .db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             r#"INSERT INTO access_reviews
-                   (request_id, visitor, visitor_sid, method, api, stage, reason,
+                   (visitor, visitor_sid, method, api, stage, reason,
                     expired_after, updated_at, created_at)
-                   VALUES (?, 'alice.example', X'01', 'POST', '/deploy', 1,
+                   VALUES ('alice.example', X'01', 'POST', '/deploy', 1,
                     'matched review rule: POST /deploy **',
                     CAST(strftime('%s', 'now', '+1 day') AS INTEGER),
                     CAST(strftime('%s', 'now') AS INTEGER),
                     CAST(strftime('%s', 'now') AS INTEGER))"#,
-            [request_id.as_str().into()],
+            [],
         ))
         .await
         .unwrap();
@@ -1091,7 +1076,7 @@ async fn review_approval_survives_reload_and_remains_revocable_and_identity_boun
             )
             .await
             .unwrap(),
-        AuthResult::Reviewing(_)
+        AuthResult::Denied
     ));
     assert!(matches!(
         reloaded
