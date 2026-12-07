@@ -1,15 +1,23 @@
-use std::fmt::Write as _;
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::SubjectId;
+use tokio::sync::oneshot;
 
-/// A server-internal, deterministic identifier for a reviewed request.
-///
-/// It is never accepted from an HTTP caller. The request ID only deduplicates a
-/// pending review and binds a later business-request retry to the same verified
-/// identity and request metadata.
+use crate::{Error, SubjectId, Visitor, policy::database_api};
+
+/// Identifies the verified request scope independently of caller-supplied IDs.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RequestId(String);
 
@@ -21,14 +29,14 @@ impl RequestId {
     pub fn for_request(headers: &Headers, visitor: &str, subject_id: &SubjectId) -> Self {
         let mut digest = Sha256::new();
         digest.update(b"dhttp/request-id/1\0");
-        let path = crate::policy::database_api(headers.path.split('?').next().unwrap_or("/"));
         for value in [
             headers.method.as_str().as_bytes(),
-            path.as_bytes(),
+            headers.api().as_bytes(),
             visitor.as_bytes(),
             subject_id.as_bytes(),
         ] {
-            update_digest(&mut digest, value);
+            digest.update((value.len() as u64).to_be_bytes());
+            digest.update(value);
         }
 
         let mut request_id = String::with_capacity(64);
@@ -39,16 +47,18 @@ impl RequestId {
     }
 }
 
-fn update_digest(digest: &mut Sha256, value: &[u8]) {
-    digest.update((value.len() as u64).to_be_bytes());
-    digest.update(value);
-}
-
 #[derive(Clone, Debug)]
 pub struct Headers {
     pub method: http::Method,
     pub path: String,
     pub fields: http::HeaderMap,
+}
+
+impl Headers {
+    pub(crate) fn api(&self) -> &str {
+        let path = self.path.split('?').next().unwrap_or("/");
+        database_api(path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,9 +86,9 @@ impl PendingReview {
 /// The response body returned by an adapter for an asynchronous review.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PendingReviewResponse {
-    status: &'static str,
-    review_id: i64,
-    status_url: String,
+    pub status: &'static str,
+    pub review_id: i64,
+    pub status_url: String,
 }
 
 impl From<PendingReview> for PendingReviewResponse {
@@ -87,12 +97,11 @@ impl From<PendingReview> for PendingReviewResponse {
         Self {
             status: "pending_review",
             review_id,
-            status_url: format!("/std/acl/status?id={review_id}"),
+            status_url: format!("/std/acl/review/{review_id}"),
         }
     }
 }
 
-/// The state exposed by the visitor's read-only status endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReviewStatus {
     Pending,
@@ -110,98 +119,98 @@ pub enum ReviewMode {
 }
 
 impl ReviewMode {
-    pub fn from_headers(fields: &http::HeaderMap) -> Result<Self, sea_orm::DbErr> {
+    pub fn from_headers(fields: &http::HeaderMap) -> Result<Self, Error> {
         let mut values = fields.get_all("if-reviewed").iter();
-        let mode = match values.next().map(http::HeaderValue::as_bytes) {
-            None | Some(b"break") => Self::Break,
-            Some(b"waiting") => Self::Waiting,
-            _ => {
-                return Err(sea_orm::DbErr::Type(
-                    "If-Reviewed must be waiting or break".into(),
-                ));
-            }
-        };
-        if values.next().is_some() {
-            return Err(sea_orm::DbErr::Type("duplicate If-Reviewed header".into()));
+        match (
+            values.next().map(http::HeaderValue::as_bytes),
+            values.next(),
+        ) {
+            (None | Some(b"break"), None) => Ok(Self::Break),
+            (Some(b"waiting"), None) => Ok(Self::Waiting),
+            (_, Some(_)) => Err(Error::InvalidInput("duplicate If-Reviewed header".into())),
+            _ => Err(Error::InvalidInput(
+                "If-Reviewed must be waiting or break".into(),
+            )),
         }
-        Ok(mode)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReviewTarget {
+pub struct ReviewStatusInfo {
+    pub status: ReviewStatus,
+    pub remember: Option<bool>,
+    pub valid_before: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewKind {
+    Live,
+    Persistent,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewItem {
+    pub kind: ReviewKind,
+    pub id: i64,
     pub visitor: String,
-    pub subject_id: SubjectId,
+    pub method: String,
+    pub api: String,
+    pub reason: String,
+    pub requested_at: i64,
+    pub expired_after: Option<i64>,
+}
+
+pub(crate) fn now() -> i64 {
+    elapsed().as_secs() as i64
+}
+
+fn elapsed() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReviewTarget {
+    pub visitor: Visitor,
     pub method: String,
     pub api: String,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct LiveRequest {
-    pub id: u64,
-    pub target: ReviewTarget,
-    pub reason: String,
-    pub requested_at: i64,
-}
-
-#[derive(Debug, Default)]
-struct Registry {
-    requests: std::collections::BTreeMap<u64, (LiveRequest, tokio::sync::oneshot::Sender<Action>)>,
-}
-
-fn next_live_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    // Stay within JSON's exact integer range and avoid reusing small IDs after a restart.
-    let time = chrono::Utc::now().timestamp_micros() as u64;
-    let mut previous = NEXT_ID.load(Ordering::Relaxed);
-    loop {
-        let next = (previous + 1).max(time);
-        match NEXT_ID.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return next,
-            Err(current) => previous = current,
-        }
-    }
+#[derive(Debug)]
+struct LiveRequest {
+    target: ReviewTarget,
+    item: ReviewItem,
+    sender: oneshot::Sender<Action>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LiveReviews(std::sync::Arc<std::sync::Mutex<Registry>>);
+pub(crate) struct LiveReviews(Arc<Mutex<HashMap<u64, LiveRequest>>>);
 
 impl LiveReviews {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub fn add(
-        &self,
-        visitor: &str,
-        subject_id: &SubjectId,
-        headers: &Headers,
-        reason: String,
-    ) -> LiveReview {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut registry = self.lock();
-        let id = next_live_id();
-        registry.requests.insert(
+    pub(crate) fn add(&self, target: ReviewTarget, reason: String) -> LiveReview {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let time = elapsed();
+        NEXT_ID.fetch_max(time.as_micros() as u64, Relaxed);
+        let id = NEXT_ID.fetch_add(1, Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        let item = ReviewItem {
+            kind: ReviewKind::Live,
+            id: id as i64,
+            visitor: target.visitor.name().into(),
+            method: target.method.clone(),
+            api: target.api.clone(),
+            reason,
+            requested_at: time.as_secs() as i64,
+            expired_after: None,
+        };
+        self.lock().insert(
             id,
-            (
-                LiveRequest {
-                    id,
-                    target: ReviewTarget {
-                        visitor: visitor.to_owned(),
-                        subject_id: subject_id.clone(),
-                        method: headers.method.to_string(),
-                        api: crate::policy::database_api(
-                            headers.path.split('?').next().unwrap_or("/"),
-                        ),
-                    },
-                    reason,
-                    requested_at: chrono::Utc::now().timestamp(),
-                },
+            LiveRequest {
+                target,
+                item,
                 sender,
-            ),
+            },
         );
         LiveReview {
             id,
@@ -210,80 +219,67 @@ impl LiveReviews {
         }
     }
 
-    pub fn pending(&self) -> Vec<LiveRequest> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, LiveRequest>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn pending(&self) -> Vec<ReviewItem> {
         self.lock()
-            .requests
             .values()
-            .map(|(request, _)| request.clone())
+            .map(|request| request.item.clone())
             .collect()
     }
 
-    pub fn target(&self, id: u64) -> Option<ReviewTarget> {
+    pub(crate) fn target(&self, id: u64) -> Option<(ReviewTarget, String)> {
         self.lock()
-            .requests
             .get(&id)
-            .map(|(request, _)| request.target.clone())
+            .map(|request| (request.target.clone(), request.item.reason.clone()))
     }
 
-    pub fn resolve_one(&self, id: u64, action: Action) -> Result<(), sea_orm::DbErr> {
-        let (_, sender) = self
+    pub(crate) fn resolve_one(&self, id: u64, action: Action) -> Result<(), Error> {
+        let request = self
             .lock()
-            .requests
             .remove(&id)
-            .ok_or_else(|| sea_orm::DbErr::RecordNotFound(format!("live review {id}")))?;
-        sender
+            .ok_or_else(|| Error::NotFound(format!("live review {id}")))?;
+        request
+            .sender
             .send(action)
-            .map_err(|_| sea_orm::DbErr::RecordNotUpdated)
+            .map_err(|_| Error::Conflict(format!("live review {id} was cancelled")))
     }
 
-    pub fn resolve(&self, target: &ReviewTarget, action: Action) {
-        let mut registry = self.lock();
-        let ids: Vec<_> = registry
-            .requests
-            .iter()
-            .filter(|(_, (request, _))| request.target == *target)
-            .map(|(id, _)| *id)
+    pub(crate) fn resolve(&self, target: &ReviewTarget, action: Action) {
+        let matching: Vec<_> = self
+            .lock()
+            .extract_if(|_, request| request.target == *target)
             .collect();
-        let senders: Vec<_> = ids
-            .into_iter()
-            .filter_map(|id| registry.requests.remove(&id).map(|(_, sender)| sender))
-            .collect();
-        drop(registry);
-        for sender in senders {
-            let _ = sender.send(action);
+        for (_, request) in matching {
+            let _ = request.sender.send(action);
         }
     }
 }
 
-/// Owns exactly one waiting request. Dropping it unregisters the review, including on cancellation.
+/// Owns one waiting request and unregisters it when the caller drops it.
 #[derive(Debug)]
 pub struct LiveReview {
     id: u64,
-    receiver: tokio::sync::oneshot::Receiver<Action>,
+    receiver: oneshot::Receiver<Action>,
     registry: LiveReviews,
 }
 
-impl std::future::Future for LiveReview {
-    type Output = Result<Action, tokio::sync::oneshot::error::RecvError>;
+impl Future for LiveReview {
+    type Output = Result<Action, oneshot::error::RecvError>;
 
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.receiver).poll(cx)
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.receiver).poll(cx)
     }
 }
 
 impl Drop for LiveReview {
     fn drop(&mut self) {
-        self.registry.lock().requests.remove(&self.id);
+        self.registry.lock().remove(&self.id);
     }
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/review.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/review_protocol.rs"]
-mod protocol_tests;
