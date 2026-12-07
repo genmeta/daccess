@@ -1,62 +1,41 @@
 use std::{collections::HashMap, fmt, str::FromStr};
 
-use radix_trie::{Trie, TrieCommon};
 use serde::{Deserialize, Serialize};
-use snafu::Snafu;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "String", into = "String")]
+#[serde(rename_all = "snake_case")]
 pub enum Effect {
     Allow,
     Deny,
     Review,
 }
 
-#[derive(Debug, Eq, PartialEq, Snafu)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum PolicyError {
-    #[snafu(display("invalid access rule effect {effect:?}"))]
-    InvalidEffect { effect: String },
-    #[snafu(display("unknown access rule method {method:?}: {reason}"))]
-    UnknownMethod { method: String, reason: String },
-    #[snafu(display("invalid access rule grantee {grantee:?}: {reason}"))]
-    InvalidGroup { grantee: String, reason: String },
-    #[snafu(display(
-        "access rule grantee {grantee:?} has type {actual}, but the database declares type {expected}"
-    ))]
-    ParseError {
-        grantee: String,
-        expected: i32,
-        actual: i32,
-    },
+    InvalidEffect(String),
+    UnknownMethod(String),
+    InvalidGroup(String),
 }
 
-impl Effect {
-    pub(crate) fn as_str(self) -> &'static str {
-        self.into()
-    }
-}
-
-impl From<Effect> for &'static str {
-    fn from(value: Effect) -> Self {
-        match value {
-            Effect::Allow => "allow",
-            Effect::Deny => "deny",
-            Effect::Review => "review",
+impl fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEffect(value) => write!(f, "invalid access rule effect {value:?}"),
+            Self::UnknownMethod(value) => write!(f, "invalid access rule method {value:?}"),
+            Self::InvalidGroup(value) => write!(f, "invalid access rule grantee {value:?}"),
         }
     }
 }
 
-impl From<Effect> for String {
-    fn from(value: Effect) -> Self {
-        String::from(<&'static str>::from(value))
-    }
-}
+impl std::error::Error for PolicyError {}
 
-impl TryFrom<String> for Effect {
-    type Error = PolicyError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
+impl Effect {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Effect::Allow => "allow",
+            Effect::Deny => "deny",
+            Effect::Review => "review",
+        }
     }
 }
 
@@ -68,27 +47,22 @@ impl FromStr for Effect {
             "allow" => Ok(Self::Allow),
             "deny" => Ok(Self::Deny),
             "review" => Ok(Self::Review),
-            _ => Err(PolicyError::InvalidEffect {
-                effect: value.to_owned(),
-            }),
+            _ => Err(PolicyError::InvalidEffect(value.into())),
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Method {
     Specified(http::Method),
     Unspecified,
 }
 
 impl Method {
-    // Preserve the existing conversion API used by policy serialization.
-    #[allow(clippy::inherent_to_string)]
-    pub(crate) fn to_string(&self) -> String {
+    pub(crate) fn as_str(&self) -> &str {
         match self {
-            Self::Specified(method) => method.as_str().to_owned(),
-            Self::Unspecified => String::from("*"),
+            Self::Specified(method) => method.as_str(),
+            Self::Unspecified => "*",
         }
     }
 }
@@ -101,31 +75,12 @@ impl FromStr for Method {
             return Ok(Self::Unspecified);
         }
         if value.bytes().any(|byte| byte.is_ascii_lowercase()) {
-            return Err(PolicyError::UnknownMethod {
-                method: value.to_owned(),
-                reason: String::from("method must be uppercase"),
-            });
+            return Err(PolicyError::UnknownMethod(value.into()));
         }
-        http::Method::from_bytes(value.as_bytes())
+        value
+            .parse()
             .map(Self::Specified)
-            .map_err(|error| PolicyError::UnknownMethod {
-                method: value.to_owned(),
-                reason: error.to_string(),
-            })
-    }
-}
-
-impl From<Method> for String {
-    fn from(value: Method) -> Self {
-        value.to_string()
-    }
-}
-
-impl TryFrom<String> for Method {
-    type Error = PolicyError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
+            .map_err(|_| PolicyError::UnknownMethod(value.into()))
     }
 }
 
@@ -139,21 +94,11 @@ pub enum Grantee {
 }
 
 impl Grantee {
-    pub(crate) fn key(&self) -> i32 {
+    pub(crate) fn conflicts(&self) -> &'static [Self] {
         match self {
-            Self::One(_) => 0,
-            Self::Group { .. } => 1,
-            Self::Named => 2,
-            Self::Anony => 3,
-            Self::All => 4,
-        }
-    }
-
-    pub(crate) fn conflicts(&self) -> Vec<Self> {
-        match self {
-            Self::All => vec![Self::Named, Self::Anony],
-            Self::Named | Self::Anony => vec![Self::All],
-            Self::One(_) | Self::Group { .. } => Vec::new(),
+            Self::All => &[Self::Named, Self::Anony],
+            Self::Named | Self::Anony => &[Self::All],
+            Self::One(_) | Self::Group { .. } => &[],
         }
     }
 }
@@ -166,41 +111,16 @@ impl FromStr for Grantee {
             "**" => Ok(Self::Named),
             "?" => Ok(Self::Anony),
             "*?" => Ok(Self::All),
-            _ if value.contains('@') => {
-                let (title, issuer) = value.split_once('@').expect("separator was checked");
-                if title.is_empty() || issuer.is_empty() {
-                    return Err(PolicyError::InvalidGroup {
-                        grantee: value.to_owned(),
-                        reason: String::from("group title and issuer must not be empty"),
-                    });
+            _ => match value.split_once('@') {
+                Some((title, issuer)) if !title.is_empty() && !issuer.is_empty() => {
+                    Ok(Self::Group {
+                        title: title.into(),
+                        issuer: issuer.into(),
+                    })
                 }
-                Ok(Self::Group {
-                    title: title.to_owned(),
-                    issuer: issuer.to_owned(),
-                })
-            }
-            _ if !value.is_empty() => Ok(Self::One(value.to_owned())),
-            _ => Err(PolicyError::InvalidGroup {
-                grantee: value.to_owned(),
-                reason: String::from("grantee must not be empty"),
-            }),
-        }
-    }
-}
-
-impl TryFrom<(i32, String)> for Grantee {
-    type Error = PolicyError;
-
-    fn try_from((kind, value): (i32, String)) -> Result<Self, Self::Error> {
-        let grantee = value.parse::<Self>()?;
-        if grantee.key() == kind {
-            Ok(grantee)
-        } else {
-            Err(PolicyError::ParseError {
-                grantee: value,
-                expected: kind,
-                actual: grantee.key(),
-            })
+                None if !value.is_empty() => Ok(Self::One(value.into())),
+                _ => Err(PolicyError::InvalidGroup(value.into())),
+            },
         }
     }
 }
@@ -218,48 +138,52 @@ impl fmt::Display for Grantee {
 }
 
 #[derive(Default)]
-pub struct Policies(Trie<String, HashMap<Method, Trie<String, Effect>>>);
+pub struct Policies(HashMap<String, HashMap<Method, HashMap<String, Effect>>>);
 
 impl Policies {
-    pub(crate) fn insert(&mut self, method: Method, api: &str, effect: Effect, grantee: Grantee) {
-        let api = canonical_api(api);
-        if self.0.get(&api).is_none() {
-            self.0.insert(api.clone(), HashMap::new());
-        }
+    pub(crate) fn insert(&mut self, method: Method, api: &str, effect: Effect, grantee: &Grantee) {
         self.0
-            .get_mut(&api)
-            .expect("API policy was just inserted")
+            .entry(database_api(api).into())
+            .or_default()
             .entry(method)
             .or_default()
             .insert(grantee.to_string(), effect);
     }
 
     pub fn modify(&mut self, method: Method, api: &str, effect: Effect, grantee: Grantee) {
-        let api = canonical_api(api);
         for conflict in grantee.conflicts() {
-            self.remove(method.clone(), &api, conflict);
+            self.remove(method.clone(), api, conflict.clone());
         }
-        self.insert(method, &api, effect, grantee);
+        self.insert(method, api, effect, &grantee);
     }
 
     pub fn remove(&mut self, method: Method, api: &str, grantee: Grantee) {
-        let api = canonical_api(api);
-        let Some(methods) = self.0.get_mut(&api) else {
-            return;
-        };
-        let remove_method = match methods.get_mut(&method) {
-            Some(grantees) => {
-                grantees.remove(&grantee.to_string());
-                grantees.is_empty()
+        let api = database_api(api);
+        if let Some(methods) = self.0.get_mut(api)
+            && let Some(grantees) = methods.get_mut(&method)
+        {
+            grantees.remove(&grantee.to_string());
+            if grantees.is_empty() {
+                methods.remove(&method);
             }
-            None => false,
-        };
-        if remove_method {
-            methods.remove(&method);
+            if methods.is_empty() {
+                self.0.remove(api);
+            }
         }
-        if methods.is_empty() {
-            self.0.remove(&api);
-        }
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &Method, &str, Effect)> {
+        self.0.iter().flat_map(|(api, methods)| {
+            methods.iter().flat_map(move |(method, grantees)| {
+                grantees
+                    .iter()
+                    .map(move |(grantee, effect)| (api.as_str(), method, grantee.as_str(), *effect))
+            })
+        })
+    }
+
+    pub(crate) fn effect(&self, api: &str, method: &Method, grantee: &str) -> Option<Effect> {
+        self.0.get(api)?.get(method)?.get(grantee).copied()
     }
 
     pub fn evaluate(
@@ -268,60 +192,29 @@ impl Policies {
         api: &str,
         grantees: &[Grantee],
     ) -> (Effect, Method, String, Grantee) {
-        for api in api_ancestors(api) {
-            let Some(methods) = self.0.get(&api) else {
-                continue;
-            };
-
-            for method in [Method::Specified(method.clone()), Method::Unspecified] {
-                let Some(index) = methods.get(&method) else {
-                    continue;
-                };
-                for grantee in grantees {
-                    if let Some(effect) = index.get(&grantee.to_string()) {
-                        return (*effect, method, database_api(&api), grantee.clone());
+        let candidates = [Method::Specified(method.clone()), Method::Unspecified];
+        let keys: Vec<_> = grantees.iter().map(ToString::to_string).collect();
+        let mut api = database_api(api);
+        loop {
+            for method in &candidates {
+                for (grantee, key) in grantees.iter().zip(&keys) {
+                    if let Some(effect) = self.effect(api, method, key) {
+                        return (effect, method.clone(), api.into(), grantee.clone());
                     }
                 }
             }
+            if api == "/" {
+                break;
+            }
+            api = database_api(api.rsplit_once('/').map_or("/", |(parent, _)| parent));
         }
-        (
-            Effect::Deny,
-            Method::Unspecified,
-            String::from("/"),
-            Grantee::All,
-        )
+        (Effect::Deny, Method::Unspecified, "/".into(), Grantee::All)
     }
 }
 
-fn canonical_api(api: &str) -> String {
-    let api = database_api(api);
-    if api == "/" {
-        return api;
-    }
-    format!("{api}/")
-}
-
-pub(crate) fn database_api(api: &str) -> String {
-    if api == "/" {
-        String::from("/")
-    } else {
-        api.trim_end_matches('/').to_owned()
-    }
-}
-
-fn api_ancestors(api: &str) -> Vec<String> {
-    let mut api = canonical_api(api);
-    let mut ancestors = Vec::new();
-
-    loop {
-        ancestors.push(api.clone());
-        if api == "/" {
-            return ancestors;
-        }
-        api.pop();
-        let parent = api.rfind('/').unwrap_or(0);
-        api.truncate(parent + 1);
-    }
+pub(crate) fn database_api(api: &str) -> &str {
+    let trimmed = api.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
 }
 
 #[cfg(test)]

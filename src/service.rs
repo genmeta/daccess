@@ -1,384 +1,58 @@
-use std::collections::HashSet;
-
-use radix_trie::Trie;
-use sea_orm::{
-    ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, DbErr, Statement,
-    TransactionTrait, TryGetable,
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
 };
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use tokio::sync::RwLock;
 
 use crate::{
-    Effect, Grantee, Headers, Method, PendingReview, Policies, ReviewStatus, SubjectId,
-    policy::{PolicyError, database_api},
-    review::{LiveReviews, RequestId},
+    Action, Effect, Error, Grantee, Headers, LiveReview, Method, PendingReview, Policies,
+    ReviewItem, ReviewKind, ReviewMode, ReviewStatus, ReviewStatusInfo, SubjectId, Visitor,
+    policy::database_api,
+    review::{LiveReviews, RequestId, ReviewTarget, now},
 };
 
-pub struct AccessService {
-    pub(crate) db: DatabaseConnection,
-    pub(crate) owner_name: String,
-    pub(crate) contacts: RwLock<Trie<String, SubjectId>>,
-    pub(crate) policies: RwLock<Policies>,
-    pub(crate) reviews: LiveReviews,
+const REVIEW_TTL: i64 = 86_400;
+const GRANT_TTL: i64 = 600;
+const SCOPED_REVIEW: &str = "matched scoped review rule";
+const EXPIRED: &str = "stage = 'expired' OR (stage = 'pending' AND expired_after <= ?1)
+    OR (stage = 'allowed' AND remember = 0 AND consumed_at IS NULL
+        AND (invalidated_at IS NOT NULL OR grant_expires_at IS NULL OR grant_expires_at <= ?1))";
+const DELETE_RULE: &str = "DELETE FROM access_rule WHERE grantee = ?1 AND method = ?2 AND api = ?3";
+const CONSUME_GRANT: &str = "UPDATE access_review SET consumed_at = ?1, updated_at = ?1 WHERE id = (
+    SELECT id FROM access_review WHERE visitor = ?2 AND visitor_sid = ?3 AND method = ?4 AND api = ?5
+      AND stage = 'allowed' AND remember = 0 AND consumed_at IS NULL AND invalidated_at IS NULL
+      AND grant_expires_at > ?1 ORDER BY id LIMIT 1)";
+const EXPIRE_PENDING: &str = "UPDATE access_review SET stage = 'expired', updated_at = ?1
+    WHERE visitor = ?2 AND visitor_sid = ?3 AND method = ?4 AND api = ?5
+      AND stage = 'pending' AND expired_after <= ?1";
+const UPSERT_PENDING: &str = "INSERT INTO access_review
+    (visitor, visitor_sid, method, api, request_id, reason, stage, created_at, updated_at, expired_after)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?8)
+    ON CONFLICT (visitor, visitor_sid, method, api) WHERE stage = 'pending'
+    DO UPDATE SET reason = excluded.reason, updated_at = excluded.updated_at RETURNING id";
+const INVALIDATE_GRANTS: &str = "UPDATE access_review SET invalidated_at = ?1, updated_at = ?1
+    WHERE stage = 'allowed' AND remember = 0 AND consumed_at IS NULL AND invalidated_at IS NULL
+      AND grant_expires_at > ?1 AND (?2 = '*' OR method = ?2)
+      AND (?3 = '/' OR api = ?3 OR substr(api, 1, length(?3) + 1) = ?3 || '/')
+      AND (?4 IN ('**', '*?') OR instr(?4, '@') > 0 OR visitor = ?4)";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuleRecord {
+    pub grantee: String,
+    pub method: Method,
+    pub api: String,
+    pub effect: Effect,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
-impl AccessService {
-    const MIGRATIONS: [&'static str; 4] = [
-        include_str!("service/sql/schema.sql"),
-        include_str!("service/sql/migrations/v1_add_application_receipts.sql"),
-        include_str!("service/sql/migrations/v2_update_contact_lifecycle.sql"),
-        include_str!("service/sql/migrations/v3_add_review_decisions.sql"),
-    ];
-    const VERSION: u32 = 3;
-
-    pub fn new(db: DatabaseConnection, owner_name: impl Into<String>) -> Self {
-        Self {
-            db,
-            owner_name: owner_name.into(),
-            contacts: RwLock::new(Trie::new()),
-            policies: RwLock::new(Policies::default()),
-            reviews: LiveReviews::default(),
-        }
-    }
-
-    pub async fn load_from_db(
-        dbname: &str,
-        name: &str,
-        subject_id: &SubjectId,
-    ) -> Result<Self, DbErr> {
-        let db = Database::connect(dbname).await?;
-        Self::migrate(&db).await?;
-        Self::load(db, name, subject_id).await
-    }
-
-    pub(crate) async fn migrate(db: &DatabaseConnection) -> Result<(), DbErr> {
-        let module_exists = db
-            .query_one_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'module'",
-            ))
-            .await?
-            .is_some();
-
-        if !module_exists {
-            let transaction = db.begin().await?;
-            if transaction
-                .query_one_raw(Statement::from_string(
-                    DatabaseBackend::Sqlite,
-                    "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1",
-                ))
-                .await?
-                .is_some()
-            {
-                return Err(DbErr::Type(String::from(
-                    "unrecognized access database format",
-                )));
-            }
-            transaction.execute_unprepared(Self::MIGRATIONS[0]).await?;
-            transaction.commit().await?;
-        }
-
-        let module = db
-            .query_one_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT version FROM module",
-            ))
-            .await?
-            .ok_or_else(|| DbErr::Type(String::from("module table is empty")))?;
-        let version = i64::try_get(&module, "", "version")?;
-        if !(0..=i64::from(Self::VERSION)).contains(&version) {
-            return Err(DbErr::Type(format!(
-                "unsupported access database version {version}"
-            )));
-        }
-        for next in (version + 1)..=i64::from(Self::VERSION) {
-            let transaction = db.begin().await?;
-            transaction
-                .execute_unprepared(Self::MIGRATIONS[next as usize])
-                .await?;
-            transaction
-                .execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "UPDATE module SET version = ? WHERE module_name = 'access'",
-                    [next.into()],
-                ))
-                .await?;
-            transaction.commit().await?;
-        }
-        Ok(())
-    }
-
-    async fn load(
-        db: DatabaseConnection,
-        owner_name: &str,
-        owner_subject_id: &SubjectId,
-    ) -> Result<Self, DbErr> {
-        let contact_rows = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT name, subject_id FROM contacts ORDER BY id ASC",
-            ))
-            .await?;
-        let mut contacts = Trie::new();
-        contacts.insert(owner_name.to_owned(), owner_subject_id.clone());
-        for row in contact_rows {
-            let name = String::try_get(&row, "", "name")?;
-            let value = Vec::<u8>::try_get(&row, "", "subject_id")?;
-            let subject_id = SubjectId::new(value).map_err(|_| {
-                DbErr::Type(format!("invalid subject_id stored for contact {name:?}"))
-            })?;
-            contacts.insert(name, subject_id);
-        }
-
-        let policies = Self::policies_from_db(&db, owner_name).await?;
-
-        Ok(Self {
-            db,
-            owner_name: owner_name.to_owned(),
-            contacts: RwLock::new(contacts),
-            policies: RwLock::new(policies),
-            reviews: LiveReviews::default(),
-        })
-    }
-
-    pub(crate) async fn policies_from_db(
-        db: &impl ConnectionTrait,
-        owner_name: &str,
-    ) -> Result<Policies, DbErr> {
-        let rows = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT method, api, effect, grantee_type, grantee \
-                 FROM access_rules ORDER BY id ASC",
-            ))
-            .await?;
-        let mut policies = Policies::default();
-        policies.insert(Method::Unspecified, "/", Effect::Deny, Grantee::All);
-        policies.insert(
-            Method::Unspecified,
-            "/",
-            Effect::Allow,
-            Grantee::One(owner_name.to_owned()),
-        );
-        let mut initialized = HashSet::new();
-
-        for row in rows {
-            let method = String::try_get(&row, "", "method")?.parse::<Method>()?;
-            let api = String::try_get(&row, "", "api")?;
-            if initialized.insert((method.clone(), api.clone())) {
-                policies.insert(method.clone(), &api, Effect::Deny, Grantee::All);
-                policies.insert(
-                    method.clone(),
-                    &api,
-                    Effect::Allow,
-                    Grantee::One(owner_name.to_owned()),
-                );
-            }
-
-            let effect = String::try_get(&row, "", "effect")?.parse()?;
-            let grantee_type = i32::try_get(&row, "", "grantee_type")?;
-            let grantee = Grantee::try_from((grantee_type, String::try_get(&row, "", "grantee")?))?;
-            policies.insert(method, &api, effect, grantee);
-        }
-
-        Ok(policies)
-    }
-
-    pub async fn auth(
-        &self,
-        headers: Headers,
-        name: Option<&str>,
-        subject_id: Option<&SubjectId>,
-    ) -> Result<AuthResult, DbErr> {
-        self.auth_scoped(headers, name, subject_id, None).await
-    }
-
-    /// Apply a host-resolved operation grant to this request. Reviews and subject
-    /// bindings still use the real method, resource, and authenticated visitor.
-    pub async fn auth_scoped(
-        &self,
-        headers: Headers,
-        name: Option<&str>,
-        subject_id: Option<&SubjectId>,
-        decision: Option<(Effect, Grantee)>,
-    ) -> Result<AuthResult, DbErr> {
-        let mode = crate::ReviewMode::from_headers(&headers.fields)?;
-        if name.is_some() != subject_id.is_some() {
-            return Err(DbErr::Type(String::from(
-                "name and subject_id must either both be present or both be absent",
-            )));
-        }
-        let api = headers
-            .path
-            .split_once('?')
-            .map_or(headers.path.as_str(), |v| v.0);
-        if !api.starts_with('/') {
-            return Err(DbErr::Type(format!(
-                "invalid request path {:?}",
-                headers.path
-            )));
-        }
-        let api = database_api(api);
-
-        let grantees = match name {
-            Some(name) => vec![Grantee::One(name.to_owned()), Grantee::Named, Grantee::All],
-            None => vec![Grantee::Anony, Grantee::All],
-        };
-        // Keep registration and policy evaluation atomic with respect to a review decision.
-        let policies = self.policies.read().await;
-        let (policy_effect, policy_method, policy_api, policy_grantee) = match decision {
-            Some((effect, grantee)) => (
-                effect,
-                Method::Specified(headers.method.clone()),
-                api.clone(),
-                grantee,
-            ),
-            None => policies.evaluate(&headers.method, &api, &grantees),
-        };
-        let subject_changed = match (name, subject_id) {
-            (Some(name), Some(subject_id)) => self
-                .contacts
-                .read()
-                .await
-                .get(name)
-                .is_some_and(|known| known != subject_id),
-            _ => false,
-        };
-        let reason = match policy_effect {
-            Effect::Allow
-                if subject_changed
-                    && matches!(policy_grantee, Grantee::One(_) | Grantee::Group { .. }) =>
-            {
-                String::from("subject_id changed")
-            }
-            Effect::Allow => return Ok(AuthResult::Allowed),
-            Effect::Deny => return Ok(AuthResult::Denied),
-            Effect::Review => format!(
-                "matched review rule: {} {} {}",
-                policy_method.to_string(),
-                policy_api,
-                policy_grantee
-            ),
-        };
-
-        let Some((visitor, visitor_sid)) = name.zip(subject_id) else {
-            // A review must be queryable only by the authenticated subject that
-            // initiated it. Anonymous review requests therefore fail closed.
-            return Ok(AuthResult::Denied);
-        };
-        let consumed = self.db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            "UPDATE access_reviews SET consumed_at=CAST(strftime('%s','now') AS INTEGER),updated_at=CAST(strftime('%s','now') AS INTEGER) WHERE id=(SELECT id FROM access_reviews WHERE visitor=? AND visitor_sid=? AND method=? AND api=? AND stage=1 AND remember=0 AND consumed_at IS NULL AND invalidated_at IS NULL AND grant_expires_at>CAST(strftime('%s','now') AS INTEGER) ORDER BY id LIMIT 1) AND consumed_at IS NULL AND invalidated_at IS NULL",
-            [visitor.into(), visitor_sid.as_bytes().to_vec().into(), headers.method.as_str().into(), api.as_str().into()],
-        )).await?.rows_affected();
-        if consumed == 1 {
-            return Ok(AuthResult::Allowed);
-        }
-        if mode == crate::ReviewMode::Waiting {
-            return Ok(AuthResult::Waiting(self.reviews.add(
-                visitor,
-                visitor_sid,
-                &headers,
-                reason,
-            )));
-        }
-        let request_id = RequestId::for_request(&headers, visitor, visitor_sid);
-        let id = self
-            .persistent_review(
-                visitor,
-                visitor_sid,
-                request_id.as_str(),
-                headers.method.as_str(),
-                &api,
-                &reason,
-            )
-            .await?;
-        Ok(AuthResult::Reviewing(PendingReview::new(id)))
-    }
-
-    async fn persistent_review(
-        &self,
-        visitor: &str,
-        visitor_sid: &SubjectId,
-        request_id: &str,
-        method: &str,
-        api: &str,
-        reason: &str,
-    ) -> Result<i64, DbErr> {
-        // A resolved round keeps its ID and outcome. Only pending rounds deduplicate.
-        self.db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            "UPDATE access_reviews SET stage=3,updated_at=CAST(strftime('%s','now') AS INTEGER) WHERE visitor=? AND visitor_sid=? AND method=? AND api=? AND stage=0 AND expired_after<=CAST(strftime('%s','now') AS INTEGER)",
-            [visitor.into(), visitor_sid.as_bytes().to_vec().into(), method.into(), api.into()],
-        )).await?;
-        let row = self.db.query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            "INSERT INTO access_reviews(request_id,visitor,visitor_sid,method,api,stage,reason,expired_after,updated_at,created_at) VALUES(?,?,?,?,?,0,?,CAST(strftime('%s','now','+1 day') AS INTEGER),CAST(strftime('%s','now') AS INTEGER),CAST(strftime('%s','now') AS INTEGER)) ON CONFLICT(visitor,visitor_sid,method,api) WHERE stage=0 DO UPDATE SET reason=excluded.reason RETURNING id",
-            [request_id.into(),visitor.into(),visitor_sid.as_bytes().to_vec().into(),method.into(),api.into(),reason.into()],
-        )).await?.ok_or_else(|| DbErr::RecordNotInserted)?;
-        row.try_get("", "id")
-    }
-
-    pub fn database(&self) -> &DatabaseConnection {
-        &self.db
-    }
-
-    pub async fn review_status(
-        &self,
-        id: i64,
-        visitor: &str,
-        subject_id: &SubjectId,
-    ) -> Result<ReviewStatus, DbErr> {
-        self.review_status_details(id, visitor, subject_id)
-            .await
-            .map(|details| details.0)
-    }
-
-    pub(crate) async fn review_status_details(
-        &self,
-        id: i64,
-        visitor: &str,
-        subject_id: &SubjectId,
-    ) -> Result<(ReviewStatus, Option<bool>, Option<i64>), DbErr> {
-        let row = self.db.query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            "SELECT stage,expired_after,remember,grant_expires_at,consumed_at,invalidated_at FROM access_reviews WHERE id=? AND visitor=? AND visitor_sid=?",
-            [id.into(),visitor.into(),subject_id.as_bytes().to_vec().into()],
-        )).await?.ok_or_else(|| DbErr::RecordNotFound(format!("review {id}")))?;
-        let stage: i32 = row.try_get("", "stage")?;
-        let remember = row
-            .try_get::<Option<i32>>("", "remember")?
-            .map(|value| value != 0);
-        let grant_expires: Option<i64> = row.try_get("", "grant_expires_at")?;
-        let expired_after: i64 = row.try_get("", "expired_after")?;
-        let time = chrono::Utc::now().timestamp();
-        let status = match stage {
-            0 if expired_after > time => ReviewStatus::Pending,
-            0 | 3 => ReviewStatus::Expired,
-            1 if remember == Some(false) => {
-                if row.try_get::<Option<i64>>("", "consumed_at")?.is_some() {
-                    ReviewStatus::Consumed
-                } else if row.try_get::<Option<i64>>("", "invalidated_at")?.is_some()
-                    || grant_expires.is_none_or(|expires| expires <= time)
-                {
-                    ReviewStatus::Expired
-                } else {
-                    ReviewStatus::Allowed
-                }
-            }
-            1 => ReviewStatus::Allowed,
-            2 => ReviewStatus::Denied,
-            _ => return Err(DbErr::Type(format!("invalid review stage {stage}"))),
-        };
-        Ok((
-            status,
-            remember,
-            if remember == Some(false) && stage == 1 {
-                grant_expires
-            } else {
-                Some(expired_after)
-            },
-        ))
-    }
+enum ReviewId {
+    Persistent(i64),
+    Live(u64),
 }
 
 #[derive(Debug)]
@@ -386,15 +60,652 @@ pub enum AuthResult {
     Allowed,
     Denied,
     Reviewing(PendingReview),
-    Waiting(crate::LiveReview),
+    Waiting(LiveReview),
 }
 
-impl From<PolicyError> for DbErr {
-    fn from(error: PolicyError) -> Self {
-        Self::Type(error.to_string())
+pub struct AccessService {
+    conn: Mutex<Connection>,
+    owner_name: String,
+    subjects: RwLock<HashMap<String, SubjectId>>,
+    policies: RwLock<Policies>,
+    reviews: LiveReviews,
+}
+
+pub fn init_schema(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(include_str!("sql/schema.sql"))?;
+    Ok(())
+}
+
+impl AccessService {
+    pub fn open(
+        path: impl AsRef<Path>,
+        owner_name: impl Into<String>,
+        owner_subject: SubjectId,
+        subjects: HashMap<String, SubjectId>,
+    ) -> Result<Self, Error> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(3000))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::from_connection(conn, owner_name, owner_subject, subjects)
+    }
+
+    pub fn from_connection(
+        conn: Connection,
+        owner_name: impl Into<String>,
+        owner_subject: SubjectId,
+        mut subjects: HashMap<String, SubjectId>,
+    ) -> Result<Self, Error> {
+        let owner_name = owner_name.into();
+        validate_name(&owner_name)?;
+        conn.busy_timeout(Duration::from_millis(3000))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        init_schema(&conn)?;
+        let policies = load_policies(&conn, &owner_name)?;
+        subjects.insert(owner_name.clone(), owner_subject);
+        Ok(Self {
+            conn: Mutex::new(conn),
+            owner_name,
+            subjects: RwLock::new(subjects),
+            policies: RwLock::new(policies),
+            reviews: LiveReviews::default(),
+        })
+    }
+
+    pub async fn set_subject(&self, name: impl Into<String>, subject_id: SubjectId) {
+        self.subjects.write().await.insert(name.into(), subject_id);
+    }
+
+    pub async fn remove_subject(&self, name: &str) {
+        if name != self.owner_name {
+            self.subjects.write().await.remove(name);
+        }
+    }
+
+    pub async fn auth(
+        &self,
+        headers: Headers,
+        visitor: Option<&Visitor>,
+    ) -> Result<AuthResult, Error> {
+        self.auth_scoped(headers, visitor, None).await
+    }
+
+    pub async fn auth_scoped(
+        &self,
+        headers: Headers,
+        visitor: Option<&Visitor>,
+        decision: Option<(Effect, Grantee)>,
+    ) -> Result<AuthResult, Error> {
+        self.authorize(headers, visitor, decision, None).await
+    }
+
+    /// Select the most specific configured policy before authorizing a
+    /// released wire request with a current resource equivalent.
+    pub async fn auth_translated(
+        &self,
+        headers: Headers,
+        visitor: Option<&Visitor>,
+        wire: (http::Method, String),
+    ) -> Result<AuthResult, Error> {
+        self.authorize(headers, visitor, None, Some(wire)).await
+    }
+
+    async fn authorize(
+        &self,
+        mut headers: Headers,
+        visitor: Option<&Visitor>,
+        decision: Option<(Effect, Grantee)>,
+        mut wire: Option<(http::Method, String)>,
+    ) -> Result<AuthResult, Error> {
+        let mode = ReviewMode::from_headers(&headers.fields)?;
+        validate_request_path(&mut headers.path)?;
+        let method = Method::Specified(headers.method.clone());
+        method_key(&method)?;
+        if let Some((method, path)) = &mut wire {
+            validate_request_path(path)?;
+            method_key(&Method::Specified(method.clone()))?;
+        }
+        if let Some(visitor) = visitor {
+            validate_name(visitor.name())?;
+        }
+        // Keep evaluation, grant consumption and review registration ordered with rule changes.
+        let policies = self.policies.read().await;
+        let subjects = self.subjects.read().await;
+        let current = evaluate(&policies, &headers.method, headers.api(), visitor);
+        let selected = if let Some((method, path)) = wire {
+            let released = evaluate(&policies, &method, &path, visitor);
+            if released.2.len() > current.2.len() {
+                headers.method = method;
+                headers.path = path;
+                released
+            } else {
+                current
+            }
+        } else {
+            current
+        };
+        let api = headers.api();
+        let binding = visitor.and_then(|visitor| subjects.get(visitor.name()));
+        let mismatch = visitor
+            .zip(binding)
+            .is_some_and(|(visitor, known)| visitor.subject_id() != known);
+        let scoped = decision.is_some();
+        let (effect, matched_method, matched_api, grantee) = match decision {
+            Some((effect, grantee)) => (effect, method, api.into(), grantee),
+            None => selected,
+        };
+        let reason = match (effect, grantee) {
+            (Effect::Allow, Grantee::One(_) | Grantee::Group { .. }) if mismatch => {
+                "subject_id changed".into()
+            }
+            (Effect::Allow, Grantee::One(_)) if binding.is_none() && !scoped => {
+                "subject_id unbound".into()
+            }
+            (Effect::Allow, _) => return Ok(AuthResult::Allowed),
+            (Effect::Deny, _) => return Ok(AuthResult::Denied),
+            (Effect::Review, grantee) => {
+                let source = if scoped {
+                    SCOPED_REVIEW
+                } else {
+                    "matched review rule"
+                };
+                let method = matched_method.as_str();
+                format!("{source}: {method} {matched_api} {grantee}")
+            }
+        };
+        let Some(visitor) = visitor else {
+            return Ok(AuthResult::Denied);
+        };
+        let (name, sid) = (visitor.name(), visitor.subject_id());
+        let (method, subject) = (headers.method.as_str(), sid.as_bytes());
+        let mut conn = self.connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let time = now();
+        let key = params![time, name, subject, method, api];
+        if !mismatch && tx.execute(CONSUME_GRANT, key)? == 1 {
+            tx.commit()?;
+            return Ok(AuthResult::Allowed);
+        }
+        if mode == ReviewMode::Waiting {
+            tx.commit()?;
+            let target = ReviewTarget {
+                visitor: visitor.clone(),
+                method: method.into(),
+                api: api.into(),
+            };
+            return Ok(AuthResult::Waiting(self.reviews.add(target, reason)));
+        }
+
+        tx.execute(EXPIRE_PENDING, key)?;
+        let request_id = RequestId::for_request(&headers, name, sid);
+        let deadline = time + REVIEW_TTL;
+        let id = tx.query_row(
+            UPSERT_PENDING,
+            params![
+                name,
+                subject,
+                method,
+                api,
+                request_id.as_str(),
+                reason,
+                time,
+                deadline
+            ],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(AuthResult::Reviewing(PendingReview::new(id)))
+    }
+
+    pub async fn set_rule(
+        &self,
+        method: Method,
+        api: &str,
+        effect: Effect,
+        grantee: Grantee,
+    ) -> Result<(), Error> {
+        let api = rule_api(api)?;
+        let method = method_key(&method)?;
+        let name = grantee_name(&grantee)?;
+        self.change_rules(|tx| {
+            for conflict in grantee.conflicts() {
+                tx.execute(DELETE_RULE, params![conflict.to_string(), method, api])?;
+            }
+            write_rule(tx, &name, method, api, effect)
+        })
+        .await
+    }
+
+    pub async fn remove_rule(
+        &self,
+        method: Method,
+        api: &str,
+        grantee: Grantee,
+    ) -> Result<bool, Error> {
+        let api = rule_api(api)?;
+        let method = method_key(&method)?;
+        let name = grantee_name(&grantee)?;
+        self.change_rules(|tx| Ok(tx.execute(DELETE_RULE, params![name, method, api])? != 0))
+            .await
+    }
+
+    pub async fn remove_rules_for_grantee(&self, grantee: &str) -> Result<u64, Error> {
+        grantee.parse::<Grantee>()?;
+        self.change_rules(|tx| {
+            Ok(tx.execute("DELETE FROM access_rule WHERE grantee = ?1", [grantee])? as u64)
+        })
+        .await
+    }
+
+    pub async fn list_rules(&self) -> Result<Vec<RuleRecord>, Error> {
+        read_rules(&self.connection(), None, None)
+    }
+
+    pub async fn list_rules_for_grantee(&self, grantee: &str) -> Result<Vec<RuleRecord>, Error> {
+        read_rules(&self.connection(), Some(grantee), None)
+    }
+
+    pub async fn list_rules_for_api(&self, api: &str) -> Result<Vec<RuleRecord>, Error> {
+        read_rules(&self.connection(), None, Some(rule_api(api)?))
+    }
+
+    pub async fn reload_policies(&self) -> Result<(), Error> {
+        self.change_rules(|_| Ok(())).await
+    }
+
+    fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    async fn change_rules<T>(
+        &self,
+        change: impl FnOnce(&Connection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut policies = self.policies.write().await;
+        let mut conn = self.connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = change(&tx)?;
+        self.commit_rules(tx, &mut policies)?;
+        Ok(result)
+    }
+
+    fn commit_rules(&self, tx: Transaction<'_>, policies: &mut Policies) -> Result<(), Error> {
+        let next = load_policies(&tx, &self.owner_name)?;
+        let time = now();
+        let removed = policies
+            .entries()
+            .filter(|(api, method, grantee, _)| next.effect(api, method, grantee).is_none());
+        let changed = next.entries().filter(|(api, method, grantee, effect)| {
+            policies.effect(api, method, grantee) != Some(*effect)
+        });
+        for (api, method, grantee, _) in removed.chain(changed) {
+            tx.execute(
+                INVALIDATE_GRANTS,
+                params![time, method.as_str(), api, grantee],
+            )?;
+        }
+        tx.commit()?;
+        *policies = next;
+        Ok(())
+    }
+
+    pub async fn list_pending_reviews(&self) -> Result<Vec<ReviewItem>, Error> {
+        let conn = self.connection();
+        let mut items = read_reviews(&conn, "stage = 'pending' AND expired_after > ?1")?;
+        items.extend(self.reviews.pending());
+        items.sort_by_key(|item| std::cmp::Reverse((item.requested_at, item.id)));
+        Ok(items)
+    }
+
+    pub async fn list_expired_reviews(&self) -> Result<Vec<ReviewItem>, Error> {
+        read_reviews(&self.connection(), EXPIRED)
+    }
+
+    pub async fn review_status(
+        &self,
+        id: i64,
+        visitor: &Visitor,
+    ) -> Result<ReviewStatusInfo, Error> {
+        validate_name(visitor.name())?;
+        let conn = self.connection();
+        let sql = format!(
+            "SELECT CASE WHEN ({EXPIRED}) THEN 'expired'
+                         WHEN stage = 'allowed' AND remember = 0 AND consumed_at IS NOT NULL
+                            THEN 'consumed'
+                         ELSE stage END,
+                    remember, CASE WHEN stage = 'allowed' AND remember = 0 THEN grant_expires_at
+                                   ELSE expired_after END
+             FROM access_review WHERE id = ?2 AND visitor = ?3 AND visitor_sid = ?4",
+        );
+        conn.query_row(
+            &sql,
+            params![now(), id, visitor.name(), visitor.subject_id().as_bytes()],
+            |row| {
+                let status = match row.get_ref(0)?.as_str()? {
+                    "pending" => ReviewStatus::Pending,
+                    "expired" => ReviewStatus::Expired,
+                    "denied" => ReviewStatus::Denied,
+                    "allowed" => ReviewStatus::Allowed,
+                    "consumed" => ReviewStatus::Consumed,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                Ok(ReviewStatusInfo {
+                    status,
+                    remember: row.get(1)?,
+                    valid_before: row.get(2)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("review {id}")))
+    }
+
+    pub async fn decide_persistent_review(
+        &self,
+        id: i64,
+        action: Action,
+        remember: bool,
+    ) -> Result<(), Error> {
+        self.decide(ReviewId::Persistent(id), action, remember)
+            .await
+    }
+
+    pub async fn decide_live_review(
+        &self,
+        id: u64,
+        action: Action,
+        remember: bool,
+    ) -> Result<(), Error> {
+        self.decide(ReviewId::Live(id), action, remember).await
+    }
+
+    async fn decide(&self, source: ReviewId, action: Action, remember: bool) -> Result<(), Error> {
+        let mut policies = self.policies.write().await;
+        let mut subjects = self.subjects.write().await;
+        let mut conn = self.connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let time = now();
+        let (stage, effect) = match action {
+            Action::Allow => ("allowed", Effect::Allow),
+            Action::Deny => ("denied", Effect::Deny),
+        };
+        let (target, reason) = match source {
+            ReviewId::Live(id) => self
+                .reviews
+                .target(id)
+                .ok_or_else(|| Error::NotFound(format!("live review {id}")))?,
+            ReviewId::Persistent(id) => {
+                let mut statement = tx.prepare(
+                    "SELECT visitor, visitor_sid, method, api, reason, stage, remember, expired_after
+                     FROM access_review WHERE id = ?1",
+                )?;
+                let mut rows = statement.query([id])?;
+                let row = rows
+                    .next()?
+                    .ok_or_else(|| Error::NotFound(format!("review {id}")))?;
+                let previous = row.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
+                if previous == stage && row.get::<_, Option<bool>>(6)? == Some(remember) {
+                    return Ok(());
+                }
+                if previous != "pending" || row.get::<_, i64>(7)? <= time {
+                    return Err(Error::Conflict(format!(
+                        "review {id} is resolved or expired"
+                    )));
+                }
+                let sid = SubjectId::new(row.get::<_, Vec<u8>>(1)?)
+                    .map_err(|error| Error::InvalidInput(error.to_string()))?;
+                let visitor = Visitor::new(row.get::<_, String>(0)?, sid);
+                (
+                    ReviewTarget {
+                        visitor,
+                        method: row.get(2)?,
+                        api: row.get(3)?,
+                    },
+                    row.get(4)?,
+                )
+            }
+        };
+        let visitor = &target.visitor;
+        let (name, sid) = (visitor.name(), visitor.subject_id());
+        validate_name(name)?;
+        if subjects.get(name).is_some_and(|known| known != sid) {
+            return Err(Error::Conflict(format!("subject_id changed for {name:?}")));
+        }
+
+        if !remember && !reason.starts_with(SCOPED_REVIEW) {
+            let method = target
+                .method
+                .parse()
+                .map_err(|_| Error::InvalidInput("invalid review method".into()))?;
+            let (effect, _, _, grantee) = evaluate(&policies, &method, &target.api, Some(visitor));
+            let unbound = effect == Effect::Allow
+                && matches!(grantee, Grantee::One(_))
+                && !subjects.contains_key(name);
+            if effect != Effect::Review && !unbound {
+                return Err(Error::Conflict("request no longer requires review".into()));
+            }
+        }
+
+        if !remember {
+            let grant_deadline = (action == Action::Allow).then_some(time + GRANT_TTL);
+            if let ReviewId::Persistent(id) = source {
+                tx.execute(
+                    "UPDATE access_review SET stage = ?1, remember = 0, decided_at = ?2,
+                         updated_at = ?2, grant_expires_at = ?3 WHERE id = ?4",
+                    params![stage, time, grant_deadline, id],
+                )?;
+            }
+            tx.commit()?;
+            return match source {
+                ReviewId::Live(id) => self.reviews.resolve_one(id, action),
+                ReviewId::Persistent(_) => Ok(()),
+            };
+        }
+        write_rule(&tx, name, &target.method, &target.api, effect)?;
+        tx.execute(
+            "UPDATE access_review SET stage = ?1, remember = 1, decided_at = ?2, updated_at = ?2
+             WHERE visitor = ?3 AND visitor_sid = ?4 AND method = ?5 AND api = ?6
+               AND stage = 'pending' AND expired_after > ?2",
+            params![stage, time, name, sid.as_bytes(), target.method, target.api],
+        )?;
+        self.commit_rules(tx, &mut policies)?;
+        if action == Action::Allow {
+            subjects.entry(name.into()).or_insert_with(|| sid.clone());
+        }
+        self.reviews.resolve(&target, action);
+        Ok(())
+    }
+
+    pub async fn delete_expired_review(&self, id: i64) -> Result<(), Error> {
+        let mut conn = self.connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("DELETE FROM access_review WHERE id = ?2 AND ({EXPIRED})");
+        if tx.execute(&sql, params![now(), id])? == 1 {
+            tx.commit()?;
+            return Ok(());
+        }
+        let exists = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM access_review WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(Error::Conflict(format!(
+                "review {id} is not eligible for deletion"
+            )));
+        }
+        Err(Error::NotFound(format!("review {id}")))
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/unit/service.rs"]
-mod tests;
+fn evaluate(
+    policies: &Policies,
+    method: &http::Method,
+    api: &str,
+    visitor: Option<&Visitor>,
+) -> (Effect, Method, String, Grantee) {
+    match visitor {
+        Some(visitor) => policies.evaluate(
+            method,
+            api,
+            &[
+                Grantee::One(visitor.name().into()),
+                Grantee::Named,
+                Grantee::All,
+            ],
+        ),
+        None => policies.evaluate(method, api, &[Grantee::Anony, Grantee::All]),
+    }
+}
+
+fn read_rules(
+    conn: &Connection,
+    grantee: Option<&str>,
+    api: Option<&str>,
+) -> Result<Vec<RuleRecord>, Error> {
+    let mut statement = conn.prepare(
+        "SELECT grantee, method, api, effect, created_at, updated_at FROM access_rule
+         WHERE (?1 IS NULL OR grantee = ?1) AND (?2 IS NULL OR api = ?2) ORDER BY id",
+    )?;
+    let mut rows = statement.query(params![grantee, api])?;
+    let mut rules = Vec::new();
+    while let Some(row) = rows.next()? {
+        rules.push(RuleRecord {
+            grantee: row.get(0)?,
+            method: row.get::<_, String>(1)?.parse()?,
+            api: row.get(2)?,
+            effect: row.get::<_, String>(3)?.parse()?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        });
+    }
+    Ok(rules)
+}
+
+fn write_rule(
+    conn: &Connection,
+    grantee: &str,
+    method: &str,
+    api: &str,
+    effect: Effect,
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT INTO access_rule (grantee, method, api, effect, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT (grantee, method, api) DO UPDATE SET effect = excluded.effect, updated_at = excluded.updated_at",
+        params![grantee, method, api, effect.as_str(), now()],
+    )?;
+    Ok(())
+}
+
+fn load_policies(conn: &Connection, owner_name: &str) -> Result<Policies, Error> {
+    let mut policies = Policies::default();
+    let owner = Grantee::One(owner_name.into());
+    policies.insert(Method::Unspecified, "/", Effect::Allow, &owner);
+    let rules = read_rules(conn, None, None)?;
+    for rule in &rules {
+        policies.insert(rule.method.clone(), &rule.api, Effect::Allow, &owner);
+        policies.insert(rule.method.clone(), &rule.api, Effect::Deny, &Grantee::All);
+    }
+    for rule in rules {
+        let owner_management = matches!(rule.api.as_str(), "/" | "/std" | "/std/acl")
+            || rule.api.starts_with("/std/acl/");
+        if owner_management && rule.grantee == owner_name && rule.effect != Effect::Allow {
+            return Err(Error::Conflict(format!(
+                "owner must retain allow access to {}",
+                rule.api
+            )));
+        }
+        policies.insert(rule.method, &rule.api, rule.effect, &rule.grantee.parse()?);
+    }
+    Ok(policies)
+}
+
+fn read_reviews(conn: &Connection, condition: &str) -> Result<Vec<ReviewItem>, Error> {
+    let sql = format!(
+        "SELECT id, visitor, method, api, reason, created_at,
+                CASE WHEN stage = 'allowed' THEN coalesce(invalidated_at, grant_expires_at, expired_after)
+                     ELSE expired_after END
+         FROM access_review WHERE {condition} ORDER BY created_at DESC, id DESC",
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let reviews = statement
+        .query_map([now()], |row: &Row<'_>| {
+            Ok(ReviewItem {
+                kind: ReviewKind::Persistent,
+                id: row.get(0)?,
+                visitor: row.get(1)?,
+                method: row.get(2)?,
+                api: row.get(3)?,
+                reason: row.get(4)?,
+                requested_at: row.get(5)?,
+                expired_after: row.get(6)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(reviews)
+}
+
+fn rule_api(api: &str) -> Result<&str, Error> {
+    validate_path(api)?;
+    if api.contains('?') {
+        return Err(Error::InvalidInput(format!("invalid rule path {api:?}")));
+    }
+    Ok(database_api(api))
+}
+
+fn validate_request_path(path: &mut String) -> Result<(), Error> {
+    if invalid_uri_characters(path) {
+        return Err(Error::InvalidInput(format!("invalid ACL path {path:?}")));
+    }
+    if let Some(query) = path.find('?') {
+        path.truncate(query);
+    }
+    validate_path(path)
+}
+
+fn invalid_uri_characters(path: &str) -> bool {
+    path.contains('#') || path.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn validate_path(path: &str) -> Result<(), Error> {
+    if !path.starts_with('/')
+        || path.contains("//")
+        || invalid_uri_characters(path)
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+        || path
+            .as_bytes()
+            .windows(3)
+            .any(|bytes| matches!(bytes, [b'%', b'2', b'f' | b'F' | b'e' | b'E']))
+    {
+        return Err(Error::InvalidInput(format!("invalid ACL path {path:?}")));
+    }
+    Ok(())
+}
+
+fn method_key(method: &Method) -> Result<&str, Error> {
+    let key = method.as_str();
+    if key.parse::<Method>()? != *method {
+        return Err(Error::InvalidInput(format!("invalid method {key:?}")));
+    }
+    Ok(key)
+}
+
+fn grantee_name(grantee: &Grantee) -> Result<String, Error> {
+    if let Grantee::One(name) = grantee {
+        validate_name(name)?;
+    }
+    let name = grantee.to_string();
+    if name.parse::<Grantee>()? != *grantee {
+        return Err(Error::InvalidInput(format!("invalid selector {name:?}")));
+    }
+    Ok(name)
+}
+
+fn validate_name(name: &str) -> Result<(), Error> {
+    if !matches!(name.parse(), Ok(Grantee::One(_))) || name.chars().any(char::is_whitespace) {
+        return Err(Error::InvalidInput(format!(
+            "invalid identity name {name:?}"
+        )));
+    }
+    Ok(())
+}
