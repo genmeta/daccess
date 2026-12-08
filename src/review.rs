@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    fmt::Write as _,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
@@ -8,44 +7,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use tokio::sync::oneshot;
 
-use crate::{Error, SubjectId, Visitor, policy::database_api};
-
-/// Identifies the verified request scope independently of caller-supplied IDs.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct RequestId(String);
-
-impl RequestId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn for_request(headers: &Headers, visitor: &str, subject_id: &SubjectId) -> Self {
-        let mut digest = Sha256::new();
-        digest.update(b"dhttp/request-id/1\0");
-        for value in [
-            headers.method.as_str().as_bytes(),
-            headers.api().as_bytes(),
-            visitor.as_bytes(),
-            subject_id.as_bytes(),
-        ] {
-            digest.update((value.len() as u64).to_be_bytes());
-            digest.update(value);
-        }
-
-        let mut request_id = String::with_capacity(64);
-        for byte in digest.finalize() {
-            write!(request_id, "{byte:02x}").expect("writing to String cannot fail");
-        }
-        Self(request_id)
-    }
-}
+use crate::{Error, Visitor, policy::database_api};
 
 #[derive(Clone, Debug)]
 pub struct Headers {
@@ -185,18 +153,18 @@ struct LiveRequest {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LiveReviews(Arc<Mutex<HashMap<u64, LiveRequest>>>);
+pub(crate) struct LiveReviews(Arc<Mutex<HashMap<i64, LiveRequest>>>);
 
 impl LiveReviews {
     pub(crate) fn add(&self, target: ReviewTarget, reason: String) -> LiveReview {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        static NEXT_ID: AtomicI64 = AtomicI64::new(1);
         let time = elapsed();
-        NEXT_ID.fetch_max(time.as_micros() as u64, Relaxed);
+        NEXT_ID.fetch_max(time.as_micros() as i64, Relaxed);
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let (sender, receiver) = oneshot::channel();
         let item = ReviewItem {
             kind: ReviewKind::Live,
-            id: id as i64,
+            id,
             visitor: target.visitor.name().into(),
             method: target.method.clone(),
             api: target.api.clone(),
@@ -219,7 +187,7 @@ impl LiveReviews {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, LiveRequest>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<i64, LiveRequest>> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
@@ -230,13 +198,13 @@ impl LiveReviews {
             .collect()
     }
 
-    pub(crate) fn target(&self, id: u64) -> Option<(ReviewTarget, String)> {
+    pub(crate) fn target(&self, id: i64) -> Option<(ReviewTarget, String)> {
         self.lock()
             .get(&id)
             .map(|request| (request.target.clone(), request.item.reason.clone()))
     }
 
-    pub(crate) fn resolve_one(&self, id: u64, action: Action) -> Result<(), Error> {
+    pub(crate) fn resolve_one(&self, id: i64, action: Action) -> Result<(), Error> {
         let request = self
             .lock()
             .remove(&id)
@@ -261,9 +229,15 @@ impl LiveReviews {
 /// Owns one waiting request and unregisters it when the caller drops it.
 #[derive(Debug)]
 pub struct LiveReview {
-    id: u64,
+    id: i64,
     receiver: oneshot::Receiver<Action>,
     registry: LiveReviews,
+}
+
+impl LiveReview {
+    pub fn id(&self) -> i64 {
+        self.id
+    }
 }
 
 impl Future for LiveReview {

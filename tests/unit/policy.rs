@@ -20,13 +20,10 @@ fn policy_values_have_one_canonical_conversion_path() {
         "alice.example".parse(),
         Ok(Grantee::One("alice.example".into()))
     );
-    assert_eq!(
-        "student@example.edu".parse(),
-        Ok(Grantee::Group {
-            title: "student".into(),
-            issuer: "example.edu".into(),
-        })
-    );
+    assert!(matches!(
+        "student@example.edu".parse::<Grantee>(),
+        Err(PolicyError::InvalidGroup(_))
+    ));
     assert_eq!("*?".parse(), Ok(Grantee::All));
     assert_eq!("**".parse(), Ok(Grantee::Named));
     assert_eq!("?".parse(), Ok(Grantee::Anony));
