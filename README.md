@@ -19,9 +19,7 @@
 - SQLite 持久化与内存 Policies 一致性更新。
 - 可直接挂载到 Axum Router 的管理 API。
 
-完整的数据模型、状态机和 HTTP API 定义见 [SPEC.md](SPEC.md)。
-
-`feat/contact-acl-v2` 分支包含尚未发布的统一联系人 API 与 schema v3；已发布 `0.1.1` 的历史协议保存在 [UPSTREAM_SPEC.md](UPSTREAM_SPEC.md)。Pishoo 固定使用本分支的具体 Git 提交；共享开发时可临时使用同级本地 path 依赖同步修改和验证。
+完整的数据模型、状态机和核心 API 以源码（`src/`）及单元测试（`tests/`）为准。
 
 ## 接入步骤
 
@@ -32,8 +30,7 @@
 access_control = { package = "daccess", version = "0.1.1", git = "https://github.com/genmeta/daccess.git", branch = "feat/contact-acl-v2" }
 ```
 
-发布包名为 `daccess`，Rust 库名保留 `access_control`。首次发布和 CI 认证说明见
-[RELEASING.md](RELEASING.md)。分支依赖的具体提交由承载应用的 `Cargo.lock` 固定。
+发布包名为 `daccess`，Rust 库名保留 `access_control`。分支依赖的具体提交由承载应用的 `Cargo.lock` 固定。
 
 ### 1. 为 profile 创建 AccessService
 
@@ -54,7 +51,7 @@ let acl = Arc::new(
 );
 ```
 
-一个进程可以承载多个 profile，但不得在 profile 之间共享 `AccessService`。项目内的实际初始化代码见 [`pishoo/src/service/source.rs`](../pishoo/src/service/source.rs)。
+一个进程可以承载多个 profile，但不得在 profile 之间共享 `AccessService`。
 
 ### 2. 从 mTLS 连接构造 Visitor
 
@@ -70,7 +67,7 @@ let visitor = Visitor::new(
 request.extensions_mut().insert(visitor.clone());
 ```
 
-`SubjectId` 最长 64 字节。pishoo 使用证书 SKI 中的 owner hash；项目内的提取代码见 [`gateway/src/reverse/access_control.rs`](../gateway/src/reverse/access_control.rs)。
+`SubjectId` 最长 64 字节，由宿主的已认证 mTLS/DHTTP 连接提取（例如证书 SKI 中的 owner hash）。
 
 ### 3. 在业务 Router 外执行权限检查
 
@@ -119,7 +116,7 @@ match acl
 
 `status_url` 仅允许原已验证身份查询，返回 `pending`、`allowed`、`denied`、`expired` 或 `consumed`，以及 `remember`、`valid_before`。异步调用方保存审批编号并轮询状态，pending 时不重发业务；denied／expired 停止本轮任务，allowed／consumed 恢复业务调用并按当前 ACL 重新鉴权。状态查询不消耗额度，consumed 仅代表通过过鉴权，不保证业务成功；失败、取消或响应丢失不退还额度。长期 ACL 不受审批到期时间限制。
 
-内部 request ID 从 method、规范化 path、visitor 和 SubjectId 派生，只用于待审范围去重，不含 query、普通 headers 或正文。已决定编号不复用，新一轮生成新编号；重复提交相同决定不会再产生额度。相关方法／路径的 ACL 修改以及联系人身份、状态变更或删除会撤销旧额度。完整协议见 [SPEC.md](SPEC.md)。
+内部 request ID 从 method、规范化 path、visitor 和 SubjectId 派生，只用于待审范围去重，不含 query、普通 headers 或正文。已决定编号不复用，新一轮生成新编号；重复提交相同决定不会再产生额度。相关方法／路径的 ACL 修改以及联系人身份、状态变更或删除会撤销旧额度。
 
 ### 4. 挂载管理 API
 
@@ -141,7 +138,7 @@ let application = application.layer(your_access_control_middleware(acl.clone()))
 - `/std/acl/apis`、`/std/acl/access`、`/std/acl/allow`：权限规则管理；
 - `/std/acl/review`、`/std/acl/review/list`：审批管理；`/std/acl/status?id={id}`：发起方状态查询。
 
-具体 method、请求体和响应体见 [SPEC.md](SPEC.md)。管理请求由统一 ACL 授权，处理器不再额外要求所有者身份。
+管理请求由统一 ACL 授权，由宿主挂载对应的 `/std/acl/*` 与 `/std/contact/*` 路由。
 
 ### 5. 联系人状态拉取
 
@@ -198,13 +195,4 @@ daccess 负责 Rust 库、协议文档、测试和当前数据库结构。
 新版规则管理使用 `/std/acl/rules/{grantee}/{method}/{resource...}`，审批与回执分别使用 `/std/acl/review/{id}` 和 `/std/acl/status/{id}`。Pishoo Contact 的具名 PUT 发起本机申请，具名 POST 接收对端申请。已发布客户端的 query 形式由宿主和相应服务的过渡入口处理。
 
 
-## Test source layout
-
-Private unit tests live in the owning crate's `tests/unit/` directory, with only
-conditional module declarations in `src/`. Test cases retain their original
-module scope and production API visibility. Run `cargo test --lib` from the Rust
-crate directory; existing integration and frontend suites remain under `tests/`.
-
-## SQL 源码
-
-建库、迁移及测试夹具位置见 [SQL 目录说明](src/service/sql/README.md)。SQL 按用途组织，数据库版本和执行流程保持不变。
+测试布局由 `tests/repo_layout.rs` 自动校验；建库脚本位于 `src/sql/schema.sql`。
