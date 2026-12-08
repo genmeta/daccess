@@ -261,6 +261,95 @@ async fn owner_retains_access_to_acl_ancestors_and_subpaths() {
         .set_rule(METHOD, "/std/acl-other", Effect::Deny, grantee)
         .await
         .unwrap();
+    assert!(matches!(
+        service.auth(headers("/std/acl-other"), Some(&owner)).await,
+        Ok(AuthResult::Denied)
+    ));
+}
+
+#[tokio::test]
+async fn wildcard_rules_do_not_override_owner_access_or_explicit_owner_rules() {
+    let service = service();
+    let owner = visitor(OWNER, 1);
+    let spoofed_owner = visitor(OWNER, 9);
+    let alice = visitor(ALICE, 2);
+    let get = |path: &str| Headers {
+        method: http::Method::GET,
+        ..headers(path)
+    };
+
+    for (method, path, effect, grantee) in [
+        (
+            Method::Specified(http::Method::GET),
+            "/std/contact/list",
+            Effect::Deny,
+            Grantee::All,
+        ),
+        (Method::Unspecified, "/std/acl", Effect::Deny, Grantee::All),
+        (METHOD, RESOURCE, Effect::Review, Grantee::Named),
+    ] {
+        service
+            .set_rule(method, path, effect, grantee)
+            .await
+            .unwrap();
+    }
+
+    assert!(matches!(
+        service.auth(get("/std/contact/list"), Some(&owner)).await,
+        Ok(AuthResult::Allowed)
+    ));
+    assert!(matches!(
+        service.auth(get("/std/contact/list"), Some(&alice)).await,
+        Ok(AuthResult::Denied)
+    ));
+    assert!(matches!(
+        service.auth(get("/std/contact/list"), None).await,
+        Ok(AuthResult::Denied)
+    ));
+    assert!(matches!(
+        service.auth(get("/std/acl/rule/list"), Some(&owner)).await,
+        Ok(AuthResult::Allowed)
+    ));
+    assert!(matches!(
+        service.auth(headers(RESOURCE), Some(&owner)).await,
+        Ok(AuthResult::Allowed)
+    ));
+    assert!(matches!(
+        service.auth(headers(RESOURCE), Some(&alice)).await,
+        Ok(AuthResult::Reviewing(_))
+    ));
+    assert!(matches!(
+        service
+            .auth(get("/std/contact/list"), Some(&spoofed_owner))
+            .await,
+        Ok(AuthResult::Reviewing(_))
+    ));
+
+    service
+        .set_rule(
+            METHOD,
+            "/std/acl-other",
+            Effect::Deny,
+            Grantee::One(OWNER.into()),
+        )
+        .await
+        .unwrap();
+    service
+        .set_rule(METHOD, "/std/acl-other/child", Effect::Allow, Grantee::All)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .auth(headers("/std/acl-other/child"), Some(&owner))
+            .await,
+        Ok(AuthResult::Denied)
+    ));
+    assert!(matches!(
+        service
+            .auth(headers("/std/acl-other/child"), Some(&alice))
+            .await,
+        Ok(AuthResult::Allowed)
+    ));
 }
 
 #[tokio::test]

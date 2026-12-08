@@ -228,9 +228,15 @@ impl AccessService {
         // Keep evaluation, grant consumption and review registration ordered with rule changes.
         let policies = self.policies.read().await;
         let subjects = self.subjects.read().await;
-        let current = evaluate(&policies, &headers.method, headers.api(), visitor);
+        let current = evaluate(
+            &policies,
+            &self.owner_name,
+            &headers.method,
+            headers.api(),
+            visitor,
+        );
         let selected = if let Some((method, path)) = wire {
-            let released = evaluate(&policies, &method, &path, visitor);
+            let released = evaluate(&policies, &self.owner_name, &method, &path, visitor);
             if policy_specificity(&released) > policy_specificity(&current) {
                 headers.method = method;
                 headers.path = path;
@@ -488,7 +494,15 @@ impl AccessService {
                 .reviews
                 .target(id)
                 .ok_or_else(|| Error::NotFound(format!("live review {id}")))?;
-            validate_decision(&policies, &subjects, &target, &reason, action, false)?;
+            validate_decision(
+                &policies,
+                &self.owner_name,
+                &subjects,
+                &target,
+                &reason,
+                action,
+                false,
+            )?;
             return self.reviews.resolve_one(id, action);
         }
         let mut policies = self.policies.write().await;
@@ -536,7 +550,15 @@ impl AccessService {
                 )
             }
         };
-        validate_decision(&policies, &subjects, &target, &reason, action, remember)?;
+        validate_decision(
+            &policies,
+            &self.owner_name,
+            &subjects,
+            &target,
+            &reason,
+            action,
+            remember,
+        )?;
         let visitor = &target.visitor;
         let (name, sid) = (visitor.name(), visitor.subject_id());
 
@@ -591,6 +613,7 @@ impl AccessService {
 
 fn validate_decision(
     policies: &Policies,
+    owner_name: &str,
     subjects: &HashMap<String, SubjectId>,
     target: &ReviewTarget,
     reason: &str,
@@ -612,7 +635,8 @@ fn validate_decision(
             .method
             .parse()
             .map_err(|_| Error::InvalidInput("invalid review method".into()))?;
-        let (effect, _, _, grantee) = evaluate(policies, &method, &target.api, Some(visitor));
+        let (effect, _, _, grantee) =
+            evaluate(policies, owner_name, &method, &target.api, Some(visitor));
         let unbound =
             effect == Effect::Allow && matches!(grantee, Grantee::One(_)) && binding.is_none();
         if effect != Effect::Review && !unbound {
@@ -634,11 +658,15 @@ fn policy_specificity(
 
 fn evaluate(
     policies: &Policies,
+    owner_name: &str,
     method: &http::Method,
     api: &str,
     visitor: Option<&Visitor>,
 ) -> (Effect, Method, String, Grantee) {
     match visitor {
+        Some(visitor) if visitor.name() == owner_name => {
+            policies.evaluate(method, api, &[Grantee::One(owner_name.into())])
+        }
         Some(visitor) => policies.evaluate(
             method,
             api,
