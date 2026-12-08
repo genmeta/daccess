@@ -87,7 +87,6 @@ impl FromStr for Method {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Grantee {
     One(String),
-    Group { title: String, issuer: String },
     Named,
     Anony,
     All,
@@ -98,7 +97,15 @@ impl Grantee {
         match self {
             Self::All => &[Self::Named, Self::Anony],
             Self::Named | Self::Anony => &[Self::All],
-            Self::One(_) | Self::Group { .. } => &[],
+            Self::One(_) => &[],
+        }
+    }
+
+    pub(crate) fn specificity(&self) -> u8 {
+        match self {
+            Self::One(_) => 2,
+            Self::Named | Self::Anony => 1,
+            Self::All => 0,
         }
     }
 }
@@ -111,16 +118,8 @@ impl FromStr for Grantee {
             "**" => Ok(Self::Named),
             "?" => Ok(Self::Anony),
             "*?" => Ok(Self::All),
-            _ => match value.split_once('@') {
-                Some((title, issuer)) if !title.is_empty() && !issuer.is_empty() => {
-                    Ok(Self::Group {
-                        title: title.into(),
-                        issuer: issuer.into(),
-                    })
-                }
-                None if !value.is_empty() => Ok(Self::One(value.into())),
-                _ => Err(PolicyError::InvalidGroup(value.into())),
-            },
+            _ if !value.is_empty() && !value.contains('@') => Ok(Self::One(value.into())),
+            _ => Err(PolicyError::InvalidGroup(value.into())),
         }
     }
 }
@@ -129,7 +128,6 @@ impl fmt::Display for Grantee {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::One(name) => f.write_str(name),
-            Self::Group { title, issuer } => write!(f, "{title}@{issuer}"),
             Self::Named => f.write_str("**"),
             Self::Anony => f.write_str("?"),
             Self::All => f.write_str("*?"),

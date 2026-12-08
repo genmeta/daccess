@@ -6,8 +6,8 @@ use std::{
 };
 
 use access_control::{
-    AccessService, Action, AuthResult, Effect, Error, Grantee, Headers, Method, ReviewKind,
-    ReviewStatus, SubjectId, Visitor, init_schema,
+    AccessService, Action, AuthResult, Effect, Error, Grantee, Headers, InvalidSubjectId, Method,
+    ReviewKind, ReviewStatus, SubjectId, Visitor, init_schema,
 };
 use http::HeaderMap;
 use rusqlite::Connection;
@@ -17,15 +17,19 @@ const ALICE: &str = "alice.example";
 const RESOURCE: &str = "/std/comm/message";
 const METHOD: Method = Method::Specified(http::Method::PUT);
 
+fn subject(byte: u8) -> SubjectId {
+    SubjectId::try_from(format!("{byte:02x}").repeat(32)).unwrap()
+}
+
 fn visitor(name: &str, sid: u8) -> Visitor {
-    Visitor::new(name, SubjectId::new([sid]).unwrap())
+    Visitor::new(name, subject(sid))
 }
 
 fn service() -> AccessService {
     AccessService::from_connection(
         Connection::open_in_memory().unwrap(),
         OWNER,
-        SubjectId::new([1]).unwrap(),
+        subject(1),
         HashMap::new(),
     )
     .unwrap()
@@ -66,27 +70,39 @@ async fn pending(service: &AccessService, visitor: &Visitor) -> i64 {
 }
 
 #[test]
-fn subject_id_has_byte_limits_and_visitor_preserves_verified_identity() {
-    for length in [1, 64] {
-        let subject = SubjectId::new(vec![1; length]).unwrap();
-        let visitor = Visitor::new(ALICE, subject.clone());
-        assert_eq!(visitor.name(), ALICE);
-        assert_eq!(visitor.subject_id(), &subject);
-        assert_eq!(visitor.subject_id().as_bytes(), vec![1; length]);
-    }
-    for length in [0, 65] {
-        let error = SubjectId::new(vec![1; length]).unwrap_err();
-        assert_eq!(error.to_string(), "subject ID must contain 1 to 64 bytes");
+fn subject_id_requires_lowercase_hex_and_visitor_preserves_verified_identity() {
+    let input = "0123456789abcdef".repeat(4);
+    let subject = SubjectId::parse(&input).unwrap();
+    let visitor = Visitor::new(ALICE, subject.clone());
+    assert_eq!(visitor.name(), ALICE);
+    assert_eq!(visitor.subject_id(), &subject);
+    assert_eq!(subject.as_str(), input);
+    assert_eq!(subject.to_string(), input);
+    assert_eq!(SubjectId::try_from(input.as_str()), Ok(subject.clone()));
+    assert_eq!(SubjectId::try_from(input), Ok(subject));
+    for invalid in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+        "é".repeat(32),
+    ] {
+        assert_eq!(SubjectId::parse(&invalid), Err(InvalidSubjectId));
     }
 }
 
 #[test]
-fn schema_embeds_idempotently_and_enforces_both_selector_triggers() {
+fn schema_embeds_idempotently_and_enforces_selector_and_review_constraints() {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE identity (id INTEGER PRIMARY KEY)")
+    conn.execute_batch("CREATE TABLE identity (id INTEGER PRIMARY KEY); PRAGMA user_version = 7;")
         .unwrap();
     init_schema(&conn).unwrap();
     init_schema(&conn).unwrap();
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
     let mut statement = conn.prepare(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     ).unwrap();
@@ -120,6 +136,37 @@ fn schema_embeds_idempotently_and_enforces_both_selector_triggers() {
         conn.execute("UPDATE access_rule SET api = '/docs' WHERE id = 3", [])
             .is_err()
     );
+    assert!(
+        conn.execute("UPDATE access_rule SET api = '/' WHERE id = 1", [])
+            .is_err()
+    );
+    let insert_review = "INSERT INTO access_review
+        (visitor, visitor_sid, method, api, stage, reason, expired_after, created_at, updated_at)
+        VALUES ('alice.example', ?1, 'GET', ?2, 'pending', 'fixture', 2, 1, 1)";
+    assert!(
+        conn.execute(insert_review, ["g".repeat(64).as_str(), "/"])
+            .is_err()
+    );
+    assert!(
+        conn.execute(
+            insert_review,
+            rusqlite::params![subject(2).as_str().as_bytes(), "/"]
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            insert_review,
+            rusqlite::params![format!("{}\0x", subject(2)), "/"]
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(insert_review, [subject(2).as_str(), "/docs/"])
+            .is_err()
+    );
+    conn.execute(insert_review, [subject(2).as_str(), "/"])
+        .unwrap();
 }
 
 #[tokio::test]
@@ -128,6 +175,14 @@ async fn auth_validates_input_and_keeps_owners_administrative_binding() {
     let owner = visitor(OWNER, 1);
     let alice = visitor(ALICE, 2);
     service.remove_subject(OWNER).await;
+    assert!(matches!(
+        service.set_subject(OWNER, subject(2)).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        service.set_subject("*?", subject(2)).await,
+        Err(Error::InvalidInput(_))
+    ));
     assert!(matches!(
         service
             .auth(headers("/std/acl/review/2"), Some(&owner))
@@ -213,7 +268,10 @@ async fn subject_change_requires_review_for_exact_rules_and_preserves_broad_acce
     let service = service();
     let alice = visitor(ALICE, 2);
     let replacement = visitor(ALICE, 3);
-    service.set_subject(ALICE, alice.subject_id().clone()).await;
+    service
+        .set_subject(ALICE, alice.subject_id().clone())
+        .await
+        .unwrap();
     service
         .set_rule(METHOD, RESOURCE, Effect::Allow, Grantee::One(ALICE.into()))
         .await
@@ -237,6 +295,18 @@ async fn subject_change_requires_review_for_exact_rules_and_preserves_broad_acce
             .await,
         Err(Error::Conflict(_))
     ));
+    service
+        .decide_persistent_review(id, Action::Deny, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .review_status(id, &replacement)
+            .await
+            .unwrap()
+            .status,
+        ReviewStatus::Denied
+    );
     assert_eq!(service.remove_rules_for_grantee(ALICE).await.unwrap(), 1);
     assert_eq!(service.remove_rules_for_grantee(ALICE).await.unwrap(), 0);
     service
@@ -253,7 +323,10 @@ async fn subject_change_requires_review_for_exact_rules_and_preserves_broad_acce
 async fn released_attachment_policy_preserves_a_grant_and_respects_a_more_specific_denial() {
     let service = service();
     let alice = visitor(ALICE, 2);
-    service.set_subject(ALICE, alice.subject_id().clone()).await;
+    service
+        .set_subject(ALICE, alice.subject_id().clone())
+        .await
+        .unwrap();
     let current = "/std/comm/message/alice.example/file/shared";
     let request = || Headers {
         method: http::Method::GET,
@@ -294,6 +367,87 @@ async fn released_attachment_policy_preserves_a_grant_and_respects_a_more_specif
             .auth_translated(request(), Some(&alice), wire())
             .await,
         Ok(AuthResult::Denied)
+    ));
+}
+
+#[tokio::test]
+async fn translated_root_policy_compares_method_and_grantee_specificity() {
+    let service = service();
+    let alice = visitor(ALICE, 2);
+    service
+        .set_subject(ALICE, alice.subject_id().clone())
+        .await
+        .unwrap();
+    let wire = || (http::Method::POST, "/released".into());
+    service
+        .set_rule(Method::Unspecified, "/", Effect::Deny, Grantee::Named)
+        .await
+        .unwrap();
+    service
+        .set_rule(
+            Method::Specified(http::Method::POST),
+            "/",
+            Effect::Allow,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .auth_translated(headers("/current"), Some(&alice), wire())
+            .await,
+        Ok(AuthResult::Allowed)
+    ));
+
+    service
+        .set_rule(METHOD, "/", Effect::Deny, Grantee::Named)
+        .await
+        .unwrap();
+    service
+        .set_rule(
+            Method::Specified(http::Method::POST),
+            "/",
+            Effect::Allow,
+            Grantee::One(ALICE.into()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .auth_translated(headers("/current"), Some(&alice), wire())
+            .await,
+        Ok(AuthResult::Allowed)
+    ));
+}
+
+#[tokio::test]
+async fn an_unmatched_child_rule_does_not_block_wildcard_method_or_parent_fallback() {
+    let service = service();
+    let alice = visitor(ALICE, 2);
+    service
+        .set_rule(Method::Unspecified, "/std", Effect::Allow, Grantee::Named)
+        .await
+        .unwrap();
+    service
+        .set_rule(Method::Unspecified, RESOURCE, Effect::Allow, Grantee::Named)
+        .await
+        .unwrap();
+    let bob = Grantee::One("bob.example".into());
+    service
+        .set_rule(METHOD, RESOURCE, Effect::Deny, bob)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.auth(headers(RESOURCE), Some(&alice)).await,
+        Ok(AuthResult::Allowed)
+    ));
+    service
+        .remove_rule(Method::Unspecified, RESOURCE, Grantee::Named)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.auth(headers(RESOURCE), Some(&alice)).await,
+        Ok(AuthResult::Allowed)
     ));
 }
 
@@ -551,9 +705,11 @@ async fn rule_changes_invalidate_unused_grants_at_matching_resources() {
         .set_rule(METHOD, "/std/comm", Effect::Review, Grantee::Named)
         .await
         .unwrap();
+    let status = service.review_status(id, &alice).await.unwrap();
+    assert_eq!(status.status, ReviewStatus::Expired);
     assert_eq!(
-        service.review_status(id, &alice).await.unwrap().status,
-        ReviewStatus::Expired
+        status.valid_before,
+        service.list_expired_reviews().await.unwrap()[0].expired_after
     );
     assert_ne!(pending(&service, &alice).await, id);
     service.delete_expired_review(id).await.unwrap();
@@ -561,6 +717,65 @@ async fn rule_changes_invalidate_unused_grants_at_matching_resources() {
         service.review_status(id, &alice).await,
         Err(Error::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn an_unrelated_rule_preserves_another_visitors_grant_until_contact_removal() {
+    let service = service();
+    let alice = visitor(ALICE, 2);
+    service
+        .set_rule(Method::Unspecified, "/std", Effect::Review, Grantee::Named)
+        .await
+        .unwrap();
+    let id = pending(&service, &alice).await;
+    service
+        .decide_persistent_review(id, Action::Allow, false)
+        .await
+        .unwrap();
+    service
+        .set_rule(
+            METHOD,
+            RESOURCE,
+            Effect::Deny,
+            Grantee::One("bob.example".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.review_status(id, &alice).await.unwrap().status,
+        ReviewStatus::Allowed
+    );
+    assert_eq!(service.remove_rules_for_grantee(ALICE).await.unwrap(), 0);
+    assert_eq!(
+        service.review_status(id, &alice).await.unwrap().status,
+        ReviewStatus::Expired
+    );
+}
+
+#[tokio::test]
+async fn successful_policy_updates_advance_the_version() {
+    let service = service();
+    let start = service.policy_version();
+    review_rule(&service).await;
+    assert_eq!(service.policy_version(), start + 1);
+    assert!(
+        service
+            .set_rule(METHOD, "/", Effect::Deny, Grantee::One(OWNER.into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(service.policy_version(), start + 1);
+    service
+        .remove_rule(METHOD, RESOURCE, Grantee::Named)
+        .await
+        .unwrap();
+    assert_eq!(service.policy_version(), start + 2);
+    service.remove_rules_for_grantee(ALICE).await.unwrap();
+    assert_eq!(service.policy_version(), start + 3);
+    service.remove_rules_for_api(RESOURCE).await.unwrap();
+    assert_eq!(service.policy_version(), start + 4);
+    service.reload_policies().await.unwrap();
+    assert_eq!(service.policy_version(), start + 5);
 }
 
 #[tokio::test]
@@ -582,6 +797,8 @@ async fn live_cancellation_and_once_only_release_the_selected_waiter() {
             .iter()
             .all(|record| record.kind == ReviewKind::Live && record.expired_after.is_none())
     );
+    assert_eq!(queue[0].id, second.id());
+    assert_eq!(queue[1].id, first.id());
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(
         Pin::new(&mut first).poll(&mut context),
@@ -590,17 +807,36 @@ async fn live_cancellation_and_once_only_release_the_selected_waiter() {
     drop(second);
     assert!(matches!(
         service
-            .decide_live_review(queue[0].id as u64, Action::Allow, false)
+            .decide_live_review(queue[0].id, Action::Allow, false)
             .await,
         Err(Error::NotFound(_))
     ));
     service
-        .decide_live_review(queue[1].id as u64, Action::Allow, false)
+        .decide_live_review(queue[1].id, Action::Allow, false)
         .await
         .unwrap();
     assert_eq!(first.await.unwrap(), Action::Allow);
     assert!(service.list_pending_reviews().await.unwrap().is_empty());
     pending(&service, &alice).await;
+}
+
+#[tokio::test]
+async fn deciding_only_a_live_request_does_not_take_an_sqlite_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.db");
+    let service = AccessService::open(&path, OWNER, subject(1), HashMap::new()).unwrap();
+    let alice = visitor(ALICE, 2);
+    review_rule(&service).await;
+    let AuthResult::Waiting(live) = service.auth(waiting(), Some(&alice)).await.unwrap() else {
+        panic!("expected live review");
+    };
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    service
+        .decide_live_review(live.id(), Action::Allow, false)
+        .await
+        .unwrap();
+    assert_eq!(live.await.unwrap(), Action::Allow);
 }
 
 #[tokio::test]
@@ -612,7 +848,7 @@ async fn remembered_review_wakes_waiters_and_persists_exact_rule_across_wal_reop
         AccessService::open(
             &path,
             OWNER,
-            SubjectId::new([1]).unwrap(),
+            subject(1),
             HashMap::from([(ALICE.into(), alice.subject_id().clone())]),
         )
         .unwrap()
@@ -702,8 +938,7 @@ async fn delete_expired_review_distinguishes_existing_and_missing_ids() {
 async fn pending_deadlines_are_replaced_and_expired_reviews_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.db");
-    let service =
-        AccessService::open(&path, OWNER, SubjectId::new([1]).unwrap(), HashMap::new()).unwrap();
+    let service = AccessService::open(&path, OWNER, subject(1), HashMap::new()).unwrap();
     let conn = Connection::open(&path).unwrap();
     let alice = visitor(ALICE, 2);
     review_rule(&service).await;
@@ -727,12 +962,57 @@ async fn pending_deadlines_are_replaced_and_expired_reviews_can_be_deleted() {
     assert!(service.list_expired_reviews().await.unwrap().is_empty());
 }
 
+#[test]
+fn standalone_open_rejects_unknown_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("access.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 2).unwrap();
+    assert!(matches!(
+        AccessService::open(&path, OWNER, subject(1), HashMap::new()),
+        Err(Error::InvalidInput(message)) if message == "unsupported access database version 2"
+    ));
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn standalone_open_initializes_only_an_empty_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("access.db");
+    let service = AccessService::open(&path, OWNER, subject(1), HashMap::new()).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(service);
+
+    let legacy = dir.path().join("legacy.db");
+    let conn = Connection::open(&legacy).unwrap();
+    conn.execute_batch("CREATE TABLE legacy (value TEXT); INSERT INTO legacy VALUES ('original');")
+        .unwrap();
+    assert!(matches!(
+        AccessService::open(&legacy, OWNER, subject(1), HashMap::new()),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(
+        conn.query_row("SELECT value FROM legacy", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "original"
+    );
+}
+
 #[tokio::test]
 async fn selector_replacement_and_reload_keep_database_and_memory_consistent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.db");
-    let service =
-        AccessService::open(&path, OWNER, SubjectId::new([1]).unwrap(), HashMap::new()).unwrap();
+    let service = AccessService::open(&path, OWNER, subject(1), HashMap::new()).unwrap();
     let conn = Connection::open(&path).unwrap();
     service
         .set_rule(METHOD, RESOURCE, Effect::Deny, Grantee::Anony)
@@ -798,8 +1078,7 @@ async fn two_wal_connections_can_only_consume_one_grant() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.db");
     let alice = visitor(ALICE, 2);
-    let open =
-        || AccessService::open(&path, OWNER, SubjectId::new([1]).unwrap(), HashMap::new()).unwrap();
+    let open = || AccessService::open(&path, OWNER, subject(1), HashMap::new()).unwrap();
     let service = open();
     review_rule(&service).await;
     let id = pending(&service, &alice).await;

@@ -1,6 +1,6 @@
 # 联系人与 ACL 协议
 
-本节由当前 daccess 管理 Router 提供。除另有说明外，管理请求经过统一 ACL，不额外将所有管理操作限定为所有者。Pishoo 负责从真实 DHTTP/mTLS 连接建立 Visitor；不接受 HTTP header 伪造名称或 SubjectId。
+Pishoo 提供管理 Router，使用 daccess 判断规则和处理审批。除另有说明外，管理请求经过统一 ACL。Pishoo 根据已认证的 DHTTP/mTLS 连接建立 Visitor，名称和 SubjectId 来自连接身份。
 
 ## 路由
 
@@ -14,7 +14,7 @@
 | DELETE /std/contact | JSON names 非空数组，事务性批量删除 |
 | POST /std/contact | 远端本人提交申请；from/to 表达方向，名称与 SubjectId 校验 Visitor |
 | GET /std/contact?name=NAME | 管理者读取详情；普通访问者只读取与自身真实主体绑定的最小状态和当前授权 |
-| GET /std/acl/status?id={id} | 查询调用者的审批状态；记录必须属于 Visitor 的名称及 SubjectId |
+| GET /std/acl/review/{id} | 查询调用者的审批状态；记录必须属于 Visitor 的名称及 SubjectId |
 
 Pishoo 补充以下路由，同样先经统一 ACL：
 
@@ -54,9 +54,9 @@ PATCH 接受 status、alias、expires_after、valid_before，至少一个字段�
 
 规则仍按方法和路径段前缀匹配，不使用 query 区分授权范围。联系人 GET 通过 GET /std/contact/list 的 ACL 判断是否具有目录管理权；没有目录权限时只允许查询自己的名称且必须匹配已保存的 SubjectId，返回最小关系状态及当前授权。
 
-Named／All 授权面向已验证具名身份或所有访问者，不依赖历史联系人记录的 SubjectId；其 allow 不会因历史主体变更再生成审批。One／Group 等针对身份的 allow 仍在同名 SubjectId 变化时转审批。回执处理器在 ACL 之后继续核对记录归属，不能读取其他身份的记录。
+Named／All 授权面向已验证具名身份或所有访问者，不依赖历史联系人记录的 SubjectId；其 allow 不会因历史主体变更再生成审批。One 针对具体身份的 allow 在同名 SubjectId 变化时转审批。旧组选择器只作为历史规则保留。回执处理器在 ACL 之后继续核对记录归属，不能读取其他身份的记录。
 
-daccess 建库不写入默认 ACL。Pishoo 仅首次初始化写入 GET /std/contact allow **、GET /std/acl/status allow **、POST /std/contact allow **，并显式设置 GET /std/contact/list deny *? 以阻断父路径继承，以及 GET /std/acl/permissions 的公开发现规则；不预置 Profile／Workspace 等业务包权限。所有规则允许修改、拒绝、删除，重启不补回；本端发起核验真实所有者及所选授权写入权限，不能伪造 from 代发。
+daccess 建库不写入默认 ACL。Pishoo 在首次初始化时写入自身的默认规则。删除这些规则后，重启时也不会补回。本端发起申请时，宿主核验真实所有者及所选授权的写入权限。
 
 其他 ACL 查询、写入、审批、管理员保护及策略优先级除下述审批扩展外沿用上游 0.1.1；见 UPSTREAM_SPEC.md 的相应算法说明，旧路径和旧 SubjectId 广泛 allow 行为以本文为准。
 
@@ -65,37 +65,35 @@ daccess 建库不写入默认 ACL。Pishoo 仅首次初始化写入 GET /std/con
 调用者直接请求业务接口，由接收方统一 ACL 判断，不先申请能力或探测对方权限。合法请求头 `If-Reviewed` 仅允许单个 `waiting` 或 `break`，缺省为 `break`；非法值或重复头返回 400。ACL allow 正常执行，deny 返回 403；匿名 review 拒绝且不建待办。
 
 - `review + waiting`：只登记内存实时待办并等待原请求；批准后继续执行原业务，拒绝返回 403。请求 Future 取消、适配器超时或进程退出时清理，不将待办落库。适配器须设置有界等待；Pishoo 上限 300 秒。
-- `review + break`：保存异步待办，返回 `202 Accepted`、`Cache-Control: no-store` 和 `{"status":"pending_review","review_id":12,"status_url":"/std/acl/status?id=12"}`。默认待办期限 1 天。调用者稍后重试原业务；可选查询状态，不必先访问联系人状态。
+- `review + break`：保存异步待办，返回 `202 Accepted`、`Cache-Control: no-store` 和 `{"status":"pending_review","review_id":12,"status_url":"/std/acl/review/12"}`。默认待办期限 1 天。调用者稍后重试原业务；可选查询状态，不必先访问联系人状态。
 
-异步去重键由服务端计算：`SHA256("dhttp/request-id/1" + NUL + LP(method) + LP(normalized_path) + LP(visitor) + LP(subject_id))`，LP 为 8 字节大端长度及原始字节。路径去除 query 并沿用 ACL 规范化；普通请求头、query、正文不参与去重。外部 Request-Id 不控制审核。
+异步待审记录按 `(visitor, visitor_sid, method, api)` 去重。`visitor_sid` 使用 64 位小写十六进制文本，`api` 采用去掉 query 的规范化 ACL 路径。普通请求头、query、正文不参与去重。
 
 ### 审批管理与授权范围
 
-`GET /std/acl/review/list?status=pending|expired&kind=all|live|persistent` 默认 pending/all，合并后按 requested_at/id 倒序分页。每条有 `kind`；实时待办 expired_after=null，只出现在 pending。实时 id 与持久 id 是两个命名空间，PATCH 必须携带 kind（省略兼容为 persistent）。已断开或超时的实时待办不显示为过期历史。
+`GET /std/acl/review/list` 分别返回 `pending` 和 `expired`。每条记录用 `kind` 区分 `live` 与 `persistent`。实时待办的 `expired_after` 为 `null`，只出现在 `pending`。
 
-`PATCH /std/acl/review`：`{"id":12,"kind":"persistent","action":"allow","remember":false}`。action 为 allow/deny，remember 必填且必须为布尔值；缺失返回 422。列表顶层返回 `decision_modes:["once","always"]`。客户端未确认该能力时不能发送新语义决定，以免旧后端忽略字段而保存长期 ACL。
+`PATCH /std/acl/review/{id}` 接受 `action`（`allow` 或 `deny`）、布尔值 `remember` 和布尔值 `live`。`remember` 和 `live` 默认为 `false`。实时和持久待办使用各自的编号，批准或拒绝实时待办时使用 `live: true`。
 
 `remember=false` 不改 ACL：异步本次允许为 visitor、SubjectId、method、规范化 API 路径提供一个 10 分钟有效的数据库额度，由下一次匹配调用原子消耗；不比较 query、正文或消息 ID，不覆盖子路径。正常 ACL allow 不消耗额度，deny 优先。通过一次鉴权即消耗，不因业务失败、取消或响应丢失退还。同步本次允许／拒绝只完成选中的实时等待请求，不生成异步额度。本次拒绝结束选中异步轮次，所有跟踪该编号的任务停止本轮重试；后续业务可创建新轮次。
 
 `remember=true` 在事务中写入该具名身份对原 method 和规范化 API 路径的普通 allow/deny，更新相同范围的待审记录；提交后更新策略索引并唤醒相同范围的实时等待。长期 ACL 按既有路径段前缀规则匹配，重启后有效，直到显式修改或撤销。
 
-已有联系人必须匹配原 SubjectId，批准不能撤销拉黑，否则返回 409。仅长期决定为陌生身份建立 pending 身份绑定；所有 API 决定均不接受好友、不隐含授予其他接口。联系人申请／接受及显式初始能力选择使用单独流程，不从 requested_access 合成 API 待审。
+批准时若已知联系人与待审记录的 SubjectId 不符，返回 409。管理员仍可以拒绝该待审记录。仅长期决定为陌生身份建立 pending 身份绑定；所有 API 决定均不接受好友、不隐含授予其他接口。联系人申请／接受及显式初始能力选择使用单独流程，不从 requested_access 合成 API 待审。
 
 状态查询继续校验真实名称与 SubjectId，返回 `status`、`remember` 和 `valid_before`。状态为 pending/allowed/denied/expired/consumed，查询不消耗额度。异步调用方只在 pending 时轮询；allowed/consumed 恢复原操作并重新经过正常鉴权，denied/expired 停止当前任务。一个范围可共享待审编号，但始终只提供一个额度。已结束编号不复用，重复相同决定幂等，冲突决定返回 409。长期决定结果是历史回执；一次额度被相关方法／路径 ACL 修改、联系人身份／状态变更或删除撤销后为 expired。
 
-`DELETE /std/acl/review?id={id}` 只删除已过期的 pending 或未消耗且失效的一次允许记录。已消费和已拒绝记录保留结果。
+`DELETE /std/acl/review/{id}` 只删除已过期的 pending 或未消耗且失效的一次允许记录。已消费和已拒绝记录保留结果。
 
 ## 数据库结构迁移
 
-保留 `src/service/sql/schema.sql` 与 `src/service/sql/migrations/v<目标版本>_<具体变更>.sql` 的 v0 → v3 版本迁移链。新库先创建基线结构，已有 v0/v1/v2 数据库在原库中按版本事务升级到 v3。v2 重建联系人表以允许过期后修改、使用重复别称，并增加更新时间索引、删除记录和触发器。v3 保存决定模式、决定时间、额度过期、消耗和撤销时间，待审范围使用部分唯一索引，历史结果不再与新轮次互斥。历史已决记录按长期决定迁移，不生成额度；历史重复待审保留编号，除最新一条外标记过期。迁移保留联系人、ACL、审批和申请回执数据，以及 id 和自增序列。
-
-迁移只调整结构，不改写历史 ACL 路径、不删除规则、不插入默认授权。旧接口规则由管理员自行调整。迁移失败回滚当前事务，不自动创建新库替换原库。无法识别的格式和不支持的版本报错并保留原文件。已有数据库升级或重启均不补默认规则。
+`src/sql/schema.sql` 定义 ACL 规则与审核记录。`AccessService::open` 将空独立库初始化为 `PRAGMA user_version = 1`，遇到不可识别的库或不支持的版本时返回错误。嵌入式 `init_schema` 保留宿主的 `user_version`。已发布 Pishoo 的旧 ACL 和联系人数据由宿主迁移入口导入。
 
 
-## Query 管理资源
+## ACL 管理资源
 
-`GET/POST /std/acl/access?api=/std/comm/message`，`GET/PATCH/DELETE /std/acl/allow?name=NAME`。GET 缺省目标保留原全部树响应，有目标保留原单对象响应。api 要求开头 /，name 保留特殊 Grantee（?、*?、**、组名@签发者）。标准 query 编码，重复、空目标及写入缺目标为 400。
+`GET /std/acl/rule/list` 和 `GET /std/acl/rule/{grantee}` 返回 `{"items":[...]}`。用 `PUT` 和 `DELETE /std/acl/rule/{grantee}/{method}` 管理根路径规则，在 URL 后追加资源路径管理其他规则。支持具名身份以及 `?`、`*?`、`**` 选择器。
 
-`GET /std/acl/review/list`，`GET /std/acl/status?id=ID`，`DELETE /std/acl/review?id=ID`。id 必须唯一且为正整数；PATCH /std/acl/review 的 body 使用上文必填的 remember 字段。状态查询继续绑定真实 Visitor 的名称和主体。旧对象路径不再注册，旧对象级授权不自动转换为固定入口管理权限。
+`GET /std/acl/review/list` 返回 `{"pending":[...],"expired":[...]}`。`GET`、`PATCH` 和 `DELETE /std/acl/review/{id}` 使用正整数审批编号。状态查询继续绑定真实 Visitor 的名称和主体。
 
-`/std/acl/permissions` 由宿主提供 GET/PUT/DELETE；安装与更新在同一事务中替换能力声明，已有 ACL 授权保持。
+`GET /std/acl/permission/list` 由宿主提供，返回按能力组名称索引的对象。包安装与更新会在同一事务中替换能力声明，并保留已有 ACL 授权。

@@ -5,7 +5,7 @@ mod review;
 mod service;
 
 pub use error::Error;
-pub use identity::{SubjectId, SubjectIdError, Visitor};
+pub use identity::{InvalidSubjectId, SubjectId, Visitor};
 pub use policy::{Effect, Grantee, Method, Policies, PolicyError};
 pub use review::{
     Action, Headers, LiveReview, PendingReview, PendingReviewResponse, ReviewItem, ReviewKind,
