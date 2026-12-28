@@ -73,6 +73,7 @@ async fn pending(service: &AccessService, visitor: &Visitor) -> i64 {
 fn subject_id_requires_lowercase_hex_and_visitor_preserves_verified_identity() {
     let input = "0123456789abcdef".repeat(4);
     let subject = SubjectId::parse(&input).unwrap();
+    assert_eq!(input.parse::<SubjectId>().unwrap(), subject);
     let visitor = Visitor::new(ALICE, subject.clone());
     assert_eq!(visitor.name(), ALICE);
     assert_eq!(visitor.subject_id(), &subject);
@@ -88,6 +89,7 @@ fn subject_id_requires_lowercase_hex_and_visitor_preserves_verified_identity() {
         "é".repeat(32),
     ] {
         assert_eq!(SubjectId::parse(&invalid), Err(InvalidSubjectId));
+        assert_eq!(invalid.parse::<SubjectId>(), Err(InvalidSubjectId));
     }
 }
 

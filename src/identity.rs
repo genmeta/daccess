@@ -14,6 +14,14 @@ impl SubjectId {
     }
 }
 
+impl std::str::FromStr for SubjectId {
+    type Err = InvalidSubjectId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for SubjectId {
     type Error = InvalidSubjectId;
 
