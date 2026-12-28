@@ -111,7 +111,16 @@ fn schema_embeds_idempotently_and_enforces_selector_and_review_constraints() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(tables, ["access_review", "access_rule", "identity"]);
+    assert_eq!(
+        tables,
+        [
+            "access_operation_rule",
+            "access_review",
+            "access_review_permission",
+            "access_rule",
+            "identity"
+        ]
+    );
     conn.execute_batch(
         "INSERT INTO access_rule VALUES (1, '**', 'GET', '/docs', 'allow', 1, 1);
          INSERT INTO access_rule VALUES (2, '?', 'GET', '/docs', 'deny', 1, 1);
@@ -735,7 +744,7 @@ async fn break_deduplicates_and_once_is_bound_and_consumed_exactly_once() {
     let status = service.review_status(id, &alice).await.unwrap();
     assert_eq!(status.status, ReviewStatus::Allowed);
     assert_eq!(status.remember, Some(false));
-    assert!(status.valid_before.is_some());
+    assert_eq!(status.valid_before, None);
 
     assert!(matches!(
         service
@@ -1441,4 +1450,389 @@ async fn deleting_a_friend_cancels_default_waits_and_grants_only_after_commit() 
         .unwrap();
     assert_ne!(friend_pending(&access, &alice, "/grant").await, fresh);
     assert!(access.list_rules().await.unwrap().is_empty());
+}
+
+fn read_permission(template: &str) -> access_control::PermissionMatch {
+    use access_control::{Operation, PermissionMatch, PermissionSet};
+    PermissionMatch {
+        template: template.into(),
+        package: "author.example/journal".into(),
+        set: Some(PermissionSet {
+            package: "author.example/journal".into(),
+            version: "1.0.0".into(),
+            key: "read".into(),
+            title: serde_json::json!({"en":"Read journal","zh-CN":"阅读手记"}),
+            endpoints: [
+                "/app/journal",
+                "/journal/list",
+                "/journal/{id}",
+                "/journal/{id}/photo",
+            ]
+            .into_iter()
+            .map(|path| Operation {
+                method: "GET".into(),
+                path: path.into(),
+            })
+            .collect(),
+        }),
+    }
+}
+
+async fn read_as(
+    access: &AccessService,
+    alice: &Visitor,
+    path: &str,
+    template: &str,
+) -> AuthResult {
+    let mut req = headers(path);
+    req.method = http::Method::GET;
+    access
+        .auth_permission(req, alice, Some(read_permission(template)), |_, _| Ok(true))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn one_review_per_set_but_once_only_consumes_the_original_call_without_a_timer() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("db");
+    let open = || {
+        AccessService::open(
+            &path,
+            OWNER,
+            subject(1),
+            HashMap::from([(ALICE.into(), subject(2))]),
+        )
+        .unwrap()
+    };
+    let a = visitor(ALICE, 2);
+    let access = open();
+    let AuthResult::Reviewing(page) = read_as(&access, &a, "/app/journal", "/app/journal").await
+    else {
+        panic!()
+    };
+    let AuthResult::Reviewing(list) = read_as(&access, &a, "/journal/list", "/journal/list").await
+    else {
+        panic!()
+    };
+    let rows = access.list_pending_reviews().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request_count, 2);
+    assert_eq!(rows[0].id, page.id());
+    assert_eq!(rows[0].permission.as_ref().unwrap().key, "read");
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(page.id()),
+            Action::Allow,
+            false,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE access_review SET created_at=1,decided_at=2,expired_after=3 WHERE id=?1",
+        [page.id()],
+    )
+    .unwrap();
+    drop(access);
+    let access = open();
+    let status = access.review_status(page.id(), &a).await.unwrap();
+    assert_eq!(status.status, ReviewStatus::Allowed);
+    assert_eq!(status.valid_before, None);
+    assert!(
+        matches!(read_as(&access,&a,"/journal/list","/journal/list").await,AuthResult::Reviewing(r) if r==list)
+    );
+    assert!(matches!(
+        read_as(&access, &a, "/app/journal", "/app/journal").await,
+        AuthResult::Allowed
+    ));
+    assert_eq!(
+        access.review_status(page.id(), &a).await.unwrap().status,
+        ReviewStatus::Consumed
+    );
+    assert!(matches!(
+        read_as(&access, &a, "/app/journal", "/app/journal").await,
+        AuthResult::Reviewing(_)
+    ));
+    assert!(access.list_rules().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn remembered_set_covers_only_listed_operations_and_keeps_explicit_denials() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("db");
+    let open = || {
+        AccessService::open(
+            &path,
+            OWNER,
+            subject(1),
+            HashMap::from([(ALICE.into(), subject(2))]),
+        )
+        .unwrap()
+    };
+    let a = visitor(ALICE, 2);
+    let access = open();
+    let get = Method::Specified(http::Method::GET);
+    access
+        .set_rule(
+            get.clone(),
+            "/journal/private",
+            Effect::Deny,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    let AuthResult::Reviewing(page) = read_as(&access, &a, "/app/journal", "/app/journal").await
+    else {
+        panic!()
+    };
+    let AuthResult::Reviewing(item) = read_as(&access, &a, "/journal/x", "/journal/{id}").await
+    else {
+        panic!()
+    };
+    let mut req = waiting();
+    req.path = "/journal/x/photo".into();
+    req.method = http::Method::GET;
+    let AuthResult::Waiting(live) = access
+        .auth_permission(
+            req,
+            &a,
+            Some(read_permission("/journal/{id}/photo")),
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        access.list_pending_reviews().await.unwrap()[0].request_count,
+        3
+    );
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(page.id()),
+            Action::Allow,
+            true,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.await.unwrap(), Action::Allow);
+    assert_eq!(
+        access.review_status(item.id(), &a).await.unwrap().status,
+        ReviewStatus::Allowed
+    );
+    assert!(access.list_pending_reviews().await.unwrap().is_empty());
+    drop(access);
+    let access = open();
+    for (actual, pattern) in [
+        ("/app/journal", "/app/journal"),
+        ("/journal/y", "/journal/{id}"),
+        ("/journal/z/photo", "/journal/{id}/photo"),
+    ] {
+        assert!(matches!(
+            read_as(&access, &a, actual, pattern).await,
+            AuthResult::Allowed
+        ));
+    }
+    assert!(matches!(
+        read_as(&access, &a, "/journal/private/photo", "/journal/{id}/photo").await,
+        AuthResult::Denied
+    ));
+    let mut private = headers("/journal/list/secrets");
+    private.method = http::Method::GET;
+    assert!(matches!(
+        access.auth(private, Some(&a)).await.unwrap(),
+        AuthResult::Denied
+    ));
+    let mut added = read_permission("/journal/export");
+    added.set.as_mut().unwrap().version = "1.1.0".into();
+    added
+        .set
+        .as_mut()
+        .unwrap()
+        .endpoints
+        .push(access_control::Operation {
+            method: "GET".into(),
+            path: added.template.clone(),
+        });
+    let mut req = headers("/journal/export");
+    req.method = http::Method::GET;
+    assert!(matches!(
+        access
+            .auth_permission(req, &a, Some(added), |_, _| Ok(true))
+            .await
+            .unwrap(),
+        AuthResult::Reviewing(_)
+    ));
+    assert!(matches!(
+        access
+            .auth_or_review(headers("/journal/y"), &a, |_, _| Ok(true))
+            .await
+            .unwrap(),
+        AuthResult::Reviewing(_)
+    ));
+    assert!(
+        access
+            .remove_rule(get, "/journal/{id}", Grantee::One(ALICE.into()))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        read_as(&access, &a, "/journal/y", "/journal/{id}").await,
+        AuthResult::Reviewing(_)
+    ));
+    assert!(matches!(
+        read_as(&access, &a, "/journal/y/photo", "/journal/{id}/photo").await,
+        AuthResult::Allowed
+    ));
+    access
+        .change_contact::<_, Error>(ALICE, |_| Ok(((), None)))
+        .await
+        .unwrap();
+    access.set_subject(ALICE, subject(2)).await.unwrap();
+    assert!(matches!(
+        read_as(&access, &a, "/journal/y/photo", "/journal/{id}/photo").await,
+        AuthResult::Reviewing(_)
+    ));
+}
+
+#[tokio::test]
+async fn set_writes_are_atomic_and_do_not_overwrite_current_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("db");
+    let access = AccessService::open(
+        &path,
+        OWNER,
+        subject(1),
+        HashMap::from([(ALICE.into(), subject(2))]),
+    )
+    .unwrap();
+    let a = visitor(ALICE, 2);
+    let AuthResult::Reviewing(page) = read_as(&access, &a, "/app/journal", "/app/journal").await
+    else {
+        panic!()
+    };
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop_operation BEFORE INSERT ON access_operation_rule
+        WHEN NEW.api='/journal/list' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    )
+    .unwrap();
+    assert!(
+        access
+            .decide_with(
+                access_control::ReviewId::Persistent(page.id()),
+                Action::Allow,
+                true,
+                |_, _| Ok(true)
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        access.review_status(page.id(), &a).await.unwrap().status,
+        ReviewStatus::Pending
+    );
+    assert!(access.list_rules().await.unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER stop_operation").unwrap();
+    access
+        .set_rule(
+            Method::Unspecified,
+            "/journal/list",
+            Effect::Allow,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(page.id()),
+            Action::Deny,
+            true,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_as(&access, &a, "/journal/list", "/journal/list").await,
+        AuthResult::Allowed
+    ));
+    assert!(matches!(
+        read_as(&access, &a, "/journal/z", "/journal/{id}").await,
+        AuthResult::Denied
+    ));
+}
+
+#[tokio::test]
+async fn legacy_expired_or_incomplete_once_grants_do_not_revive_on_schema_upgrade() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(include_str!("../src/sql/schema.sql"))
+        .unwrap();
+    for (id, expiry) in [(1, Some(10_i64)), (2, None), (3, Some(4102444800_i64))] {
+        conn.execute(
+            "INSERT INTO access_review(id,visitor,visitor_sid,method,api,stage,reason,
+            remember,decided_at,grant_expires_at,created_at,updated_at,expired_after)
+            VALUES(?1,?2,?3,'GET','/legacy','allowed','matched review rule',0,2,?4,1,2,3)",
+            rusqlite::params![id, ALICE, subject(2).as_str(), expiry],
+        )
+        .unwrap();
+    }
+    let access = AccessService::from_connection(conn, OWNER, subject(1), HashMap::new()).unwrap();
+    let v = visitor(ALICE, 2);
+    for id in [1, 2] {
+        assert_eq!(
+            access.review_status(id, &v).await.unwrap().status,
+            ReviewStatus::Expired
+        );
+    }
+    let status = access.review_status(3, &v).await.unwrap();
+    assert_eq!(status.status, ReviewStatus::Allowed);
+    assert_eq!(status.valid_before, Some(4102444800));
+}
+
+#[tokio::test]
+async fn an_approval_is_detached_from_group_labels_but_never_from_the_publisher_or_operation() {
+    let access = service();
+    access.set_subject(ALICE, subject(2)).await.unwrap();
+    let v = visitor(ALICE, 2);
+    let AuthResult::Reviewing(page) = read_as(&access, &v, "/app/journal", "/app/journal").await
+    else {
+        panic!()
+    };
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(page.id()),
+            Action::Allow,
+            true,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    let incoming = || {
+        let mut request = headers("/journal/one");
+        request.method = http::Method::GET;
+        request
+    };
+    let mut current = read_permission("/journal/{id}");
+    current.set = None;
+    assert!(matches!(
+        access
+            .auth_permission(incoming(), &v, Some(current), |_, _| Ok(true))
+            .await
+            .unwrap(),
+        AuthResult::Allowed
+    ));
+    let mut replaced = read_permission("/journal/{id}");
+    replaced.package = "other.example/journal".into();
+    replaced.set.as_mut().unwrap().package = replaced.package.clone();
+    assert!(matches!(
+        access
+            .auth_permission(incoming(), &v, Some(replaced), |_, _| Ok(true))
+            .await
+            .unwrap(),
+        AuthResult::Reviewing(_)
+    ));
 }

@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## [0.3.1]
 
-- Expose policy rules at `/std/acl/rules` and `/std/acl/rules/{grantee}/{method}/{resource...}`. A named rule write can bind the contact’s verified subject within its write transaction.
-- Use `/std/acl/review/{id}` for decisions and `/std/acl/status/{id}` for the authenticated applicant’s status. Remembering a resource decision requires permission to write the corresponding rule.
-- The host can supply a scope-checked grant to `AccessService::auth_scoped`. Review records, one-use approvals and subject checks retain the real caller, method and resource.
+- Support a host-verified friend review on ACL misses and keep explicit policies authoritative.
+- Group pending reviews by visitor, subject and permission snapshot. Remembered decisions write exact operation rules atomically.
+- Remove the time limit on new one-use grants. Keep expiry and consumption information for earlier decisions.
+- Invalidate outstanding friend approvals when the contact is removed. Add read-only authorization checks for probes and status reads.
 
-## [Unreleased]
+## [0.3.0]
+
+- Consolidate rule and review storage and preserve owner access under wildcard policies.
 
 ## [0.2.0] - 2026-10-23
 

@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use tokio::sync::oneshot;
 
-use crate::{Error, Visitor, policy::database_api};
+use crate::{Error, PermissionSet, Visitor, policy::database_api};
 
 #[derive(Clone, Debug)]
 pub struct Headers {
@@ -118,6 +118,9 @@ pub enum ReviewKind {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewItem {
+    pub permission: Option<PermissionSet>,
+    pub request_count: usize,
+    pub(crate) visitor_sid: String,
     pub kind: ReviewKind,
     pub id: i64,
     pub visitor: String,
@@ -140,12 +143,16 @@ fn elapsed() -> Duration {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewTarget {
+    pub(crate) permission: Option<PermissionSet>,
     pub(crate) visitor: Visitor,
     pub(crate) method: String,
     pub(crate) api: String,
 }
 
 impl ReviewTarget {
+    pub fn permission(&self) -> Option<&PermissionSet> {
+        self.permission.as_ref()
+    }
     pub fn visitor(&self) -> &Visitor {
         &self.visitor
     }
@@ -175,6 +182,9 @@ impl LiveReviews {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let (sender, receiver) = oneshot::channel();
         let item = ReviewItem {
+            permission: target.permission.clone(),
+            request_count: 1,
+            visitor_sid: target.visitor.subject_id().as_str().to_owned(),
             kind: ReviewKind::Live,
             id,
             visitor: target.visitor.name().into(),
@@ -237,7 +247,10 @@ impl LiveReviews {
         let matching: Vec<_> = self
             .lock()
             .extract_if(|_, request| {
-                request.target == *target
+                (request.target == *target
+                    || target.permission.is_some()
+                        && request.target.visitor == target.visitor
+                        && request.target.permission == target.permission)
                     && (request.item.reason == crate::service::FRIEND_DEFAULT) == friend
             })
             .collect();
