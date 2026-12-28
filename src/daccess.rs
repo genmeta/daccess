@@ -9,6 +9,6 @@ pub use identity::{InvalidSubjectId, SubjectId, Visitor};
 pub use policy::{Effect, Grantee, Method, Policies, PolicyError};
 pub use review::{
     Action, Headers, LiveReview, PendingReview, PendingReviewResponse, ReviewItem, ReviewKind,
-    ReviewMode, ReviewStatus, ReviewStatusInfo,
+    ReviewMode, ReviewStatus, ReviewStatusInfo, ReviewTarget,
 };
-pub use service::{AccessService, AuthResult, RuleRecord, init_schema};
+pub use service::{AccessService, AuthResult, ReviewId, RuleRecord, init_schema};

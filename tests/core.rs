@@ -1201,3 +1201,244 @@ async fn two_wal_connections_can_only_consume_one_grant() {
         ReviewStatus::Consumed
     );
 }
+
+async fn friend_pending(access: &AccessService, alice: &Visitor, path: &str) -> i64 {
+    let AuthResult::Reviewing(r) = access
+        .auth_or_review(headers(path), alice, |_, target| {
+            assert_eq!(target.visitor(), alice);
+            assert_eq!(target.method(), "PUT");
+            Ok(true)
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected friend approval")
+    };
+    r.id()
+}
+
+#[tokio::test]
+async fn friend_default_only_fills_a_bound_miss_and_rechecks_before_remembering() {
+    use access_control::ReviewId::Persistent;
+    let access = service();
+    let alice = visitor(ALICE, 2);
+    access.set_subject(ALICE, subject(2)).await.unwrap();
+    assert!(matches!(
+        access.auth(headers(RESOURCE), Some(&alice)).await.unwrap(),
+        AuthResult::Denied
+    ));
+    for v in [visitor(ALICE, 3), visitor("unknown", 4)] {
+        assert!(matches!(
+            access
+                .auth_or_review(headers(RESOURCE), &v, |_, _| panic!())
+                .await
+                .unwrap(),
+            AuthResult::Denied
+        ));
+    }
+    access
+        .set_rule(Method::Unspecified, "/", Effect::Deny, Grantee::All)
+        .await
+        .unwrap();
+    assert!(matches!(
+        access
+            .auth_or_review(headers(RESOURCE), &alice, |_, _| panic!())
+            .await
+            .unwrap(),
+        AuthResult::Denied
+    ));
+    access
+        .remove_rule(Method::Unspecified, "/", Grantee::All)
+        .await
+        .unwrap();
+    let id = friend_pending(&access, &alice, RESOURCE).await;
+    let first = access.list_pending_reviews().await.unwrap();
+    assert_eq!(
+        id,
+        friend_pending(&access, &alice, &format!("{RESOURCE}?id=2")).await
+    );
+    assert_eq!(access.list_pending_reviews().await.unwrap(), first);
+    assert_eq!(first[0].reason, "friend_default");
+    for remember in [false, true] {
+        assert!(matches!(
+            access
+                .decide_persistent_review(id, Action::Allow, remember)
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            access
+                .decide_with(Persistent(id), Action::Deny, remember, |_, _| Ok(false))
+                .await,
+            Err(Error::Conflict(_))
+        ));
+    }
+    access
+        .set_rule(METHOD, "/std", Effect::Deny, Grantee::Named)
+        .await
+        .unwrap();
+    assert!(matches!(
+        access
+            .decide_with(Persistent(id), Action::Allow, true, |_, _| panic!())
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    review_rule(&access).await;
+    let explicit = pending(&access, &alice).await;
+    assert_ne!(id, explicit);
+    assert_eq!(
+        access.review_status(id, &alice).await.unwrap().status,
+        ReviewStatus::Expired
+    );
+    access
+        .decide_persistent_review(explicit, Action::Allow, false)
+        .await
+        .unwrap();
+    assert!(!access.allows(&waiting(), Some(&alice), None).await.unwrap());
+    assert!(matches!(
+        access.auth(headers(RESOURCE), Some(&alice)).await.unwrap(),
+        AuthResult::Allowed
+    ));
+}
+
+#[tokio::test]
+async fn friend_once_persists_is_consumed_only_once_and_remember_resolves_both_kinds() {
+    use access_control::ReviewId;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        AccessService::open(
+            dir.path().join("access"),
+            OWNER,
+            subject(1),
+            HashMap::from([(ALICE.into(), subject(2))]),
+        )
+        .unwrap()
+    };
+    let alice = visitor(ALICE, 2);
+    let access = open();
+    let id = friend_pending(&access, &alice, RESOURCE).await;
+    for _ in 0..2 {
+        access
+            .decide_with(ReviewId::Persistent(id), Action::Allow, false, |_, _| {
+                Ok(true)
+            })
+            .await
+            .unwrap();
+    }
+    drop(access);
+    let access = open();
+    assert!(
+        !access
+            .allows(&headers(RESOURCE), Some(&alice), None)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        access.auth(headers(RESOURCE), Some(&alice)).await.unwrap(),
+        AuthResult::Denied
+    ));
+    assert_eq!(
+        access.review_status(id, &alice).await.unwrap().status,
+        ReviewStatus::Allowed
+    );
+    let (a, b) = tokio::join!(
+        access.auth_or_review(headers(RESOURCE), &alice, |_, _| Ok(true)),
+        access.auth_or_review(headers(RESOURCE), &alice, |_, _| Ok(true))
+    );
+    assert_eq!(
+        [a, b]
+            .iter()
+            .filter(|r| matches!(r, Ok(AuthResult::Allowed)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        access.review_status(id, &alice).await.unwrap().status,
+        ReviewStatus::Consumed
+    );
+    let next = friend_pending(&access, &alice, RESOURCE).await;
+    let AuthResult::Waiting(live) = access
+        .auth_or_review(waiting(), &alice, |_, _| Ok(true))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    access
+        .decide_with(ReviewId::Live(live.id()), Action::Deny, true, |_, _| {
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    assert_eq!(live.await.unwrap(), Action::Deny);
+    assert_eq!(
+        access.review_status(next, &alice).await.unwrap().status,
+        ReviewStatus::Denied
+    );
+    drop(access);
+    let access = open();
+    assert!(matches!(
+        access
+            .auth_or_review(headers(RESOURCE), &alice, |_, _| panic!())
+            .await
+            .unwrap(),
+        AuthResult::Denied
+    ));
+    access
+        .remove_rule(METHOD, RESOURCE, Grantee::One(ALICE.into()))
+        .await
+        .unwrap();
+    assert_ne!(friend_pending(&access, &alice, RESOURCE).await, next);
+}
+
+#[tokio::test]
+async fn deleting_a_friend_cancels_default_waits_and_grants_only_after_commit() {
+    use access_control::ReviewId;
+    let access = service();
+    let alice = visitor(ALICE, 2);
+    access.set_subject(ALICE, subject(2)).await.unwrap();
+    let grant = friend_pending(&access, &alice, "/grant").await;
+    access
+        .decide_with(ReviewId::Persistent(grant), Action::Allow, false, |_, _| {
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    let id = friend_pending(&access, &alice, RESOURCE).await;
+    let AuthResult::Waiting(live) = access
+        .auth_or_review(waiting(), &alice, |_, _| Ok(true))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let failed = access
+        .change_contact::<(), Error>(ALICE, |db| {
+            db.execute("DELETE FROM access_review", [])?;
+            Err(Error::Conflict("rollback".into()))
+        })
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(access.list_pending_reviews().await.unwrap().len(), 2);
+    access
+        .change_contact::<_, Error>(ALICE, |_| Ok(((), None)))
+        .await
+        .unwrap();
+    assert!(live.await.is_err());
+    access.set_subject(ALICE, subject(2)).await.unwrap();
+    for i in [grant, id] {
+        assert_eq!(
+            access.review_status(i, &alice).await.unwrap().status,
+            ReviewStatus::Expired
+        );
+    }
+    let fresh = friend_pending(&access, &alice, "/grant").await;
+    access
+        .decide_with(ReviewId::Persistent(fresh), Action::Deny, false, |_, _| {
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    assert_ne!(friend_pending(&access, &alice, "/grant").await, fresh);
+    assert!(access.list_rules().await.unwrap().is_empty());
+}

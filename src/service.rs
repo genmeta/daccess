@@ -18,6 +18,7 @@ use crate::{
     review::{LiveReviews, ReviewTarget, now},
 };
 
+pub(crate) const FRIEND_DEFAULT: &str = "friend_default";
 const REVIEW_TTL: i64 = 86_400;
 const GRANT_TTL: i64 = 600;
 const STANDALONE_SCHEMA_VERSION: i64 = 1;
@@ -29,15 +30,15 @@ const DELETE_RULE: &str = "DELETE FROM access_rule WHERE grantee = ?1 AND method
 const CONSUME_GRANT: &str = "UPDATE access_review SET consumed_at = ?1, updated_at = ?1 WHERE id = (
     SELECT id FROM access_review WHERE visitor = ?2 AND visitor_sid = ?3 AND method = ?4 AND api = ?5
       AND stage = 'allowed' AND remember = 0 AND consumed_at IS NULL AND invalidated_at IS NULL
-      AND grant_expires_at > ?1 ORDER BY id LIMIT 1)";
+      AND grant_expires_at > ?1 AND reason=?6 ORDER BY id LIMIT 1)";
 const EXPIRE_PENDING: &str = "UPDATE access_review SET stage = 'expired', updated_at = ?1
     WHERE visitor = ?2 AND visitor_sid = ?3 AND method = ?4 AND api = ?5
-      AND stage = 'pending' AND expired_after <= ?1";
+      AND stage = 'pending' AND (expired_after <= ?1 OR reason<>?6)";
 const UPSERT_PENDING: &str = "INSERT INTO access_review
     (visitor, visitor_sid, method, api, reason, stage, created_at, updated_at, expired_after)
     VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6, ?7)
     ON CONFLICT (visitor, visitor_sid, method, api) WHERE stage = 'pending'
-    DO UPDATE SET reason = excluded.reason, updated_at = excluded.updated_at RETURNING id";
+    DO UPDATE SET updated_at = excluded.updated_at RETURNING id";
 const INVALIDATE_GRANTS: &str = "UPDATE access_review SET invalidated_at = ?1, updated_at = ?1
     WHERE stage = 'allowed' AND remember = 0 AND consumed_at IS NULL AND invalidated_at IS NULL
       AND grant_expires_at > ?1 AND (?2 = '*' OR method = ?2)
@@ -54,7 +55,7 @@ pub struct RuleRecord {
     pub updated_at: i64,
 }
 
-enum ReviewId {
+pub enum ReviewId {
     Persistent(i64),
     Live(i64),
 }
@@ -193,7 +194,8 @@ impl AccessService {
         visitor: Option<&Visitor>,
         decision: Option<(Effect, Grantee)>,
     ) -> Result<AuthResult, Error> {
-        self.authorize(headers, visitor, decision, None).await
+        self.authorize(headers, visitor, decision, None, None::<Eligibility>)
+            .await
     }
 
     /// Select the most specific configured policy before authorizing a
@@ -204,7 +206,40 @@ impl AccessService {
         visitor: Option<&Visitor>,
         wire: (http::Method, String),
     ) -> Result<AuthResult, Error> {
-        self.authorize(headers, visitor, None, Some(wire)).await
+        self.authorize(headers, visitor, None, Some(wire), None::<Eligibility>)
+            .await
+    }
+
+    /// Only an authenticated, bound visitor with no matching policy can use this fallback.
+    pub async fn auth_or_review(
+        &self,
+        headers: Headers,
+        visitor: &Visitor,
+        on_miss: impl FnOnce(&Connection, &ReviewTarget) -> Result<bool, Error> + Send,
+    ) -> Result<AuthResult, Error> {
+        self.authorize(headers, Some(visitor), None, None, Some(on_miss))
+            .await
+    }
+
+    /// Check configured access without consuming a grant or registering a review.
+    pub async fn allows(
+        &self,
+        headers: &Headers,
+        visitor: Option<&Visitor>,
+        wire: Option<(http::Method, String)>,
+    ) -> Result<bool, Error> {
+        ReviewMode::from_headers(&headers.fields)?;
+        let mut headers = headers.clone();
+        let policies = self.policies.read().await;
+        let subjects = self.subjects.read().await;
+        let matched = select(&policies, &self.owner_name, &mut headers, visitor, wire)?;
+        Ok(match matched {
+            Some((Effect::Allow, _, _, Grantee::One(_))) => {
+                visitor.is_some_and(|v| subjects.get(v.name()) == Some(v.subject_id()))
+            }
+            Some((Effect::Allow, ..)) => true,
+            _ => false,
+        })
     }
 
     async fn authorize(
@@ -212,92 +247,86 @@ impl AccessService {
         mut headers: Headers,
         visitor: Option<&Visitor>,
         decision: Option<(Effect, Grantee)>,
-        mut wire: Option<(http::Method, String)>,
+        wire: Option<(http::Method, String)>,
+        on_miss: Option<impl FnOnce(&Connection, &ReviewTarget) -> Result<bool, Error> + Send>,
     ) -> Result<AuthResult, Error> {
         let mode = ReviewMode::from_headers(&headers.fields)?;
-        validate_request_path(&mut headers.path)?;
-        let method = Method::Specified(headers.method.clone());
-        method_key(&method)?;
-        if let Some((method, path)) = &mut wire {
-            validate_request_path(path)?;
-            method_key(&Method::Specified(method.clone()))?;
-        }
-        if let Some(visitor) = visitor {
-            validate_name(visitor.name())?;
-        }
-        // Keep evaluation, grant consumption and review registration ordered with rule changes.
+        // Order evaluation, grant consumption and registration with all policy changes.
         let policies = self.policies.read().await;
         let subjects = self.subjects.read().await;
-        let current = evaluate(
-            &policies,
-            &self.owner_name,
-            &headers.method,
-            headers.api(),
-            visitor,
-        );
-        let selected = if let Some((method, path)) = wire {
-            let released = evaluate(&policies, &self.owner_name, &method, &path, visitor);
-            if policy_specificity(&released) > policy_specificity(&current) {
-                headers.method = method;
-                headers.path = path;
-                released
-            } else {
-                current
-            }
-        } else {
-            current
-        };
+        let selected = select(&policies, &self.owner_name, &mut headers, visitor, wire)?;
         let api = headers.api();
         let binding = visitor.and_then(|visitor| subjects.get(visitor.name()));
         let mismatch = visitor
             .zip(binding)
-            .is_some_and(|(visitor, known)| visitor.subject_id() != known);
+            .is_some_and(|(v, known)| v.subject_id() != known);
         let scoped = decision.is_some();
-        let (effect, matched_method, matched_api, grantee) = match decision {
-            Some((effect, grantee)) => (effect, method, api.into(), grantee),
-            None => selected,
-        };
-        let reason = match (effect, grantee) {
-            (Effect::Allow, Grantee::One(_)) if mismatch => "subject_id changed".into(),
-            (Effect::Allow, Grantee::One(_)) if binding.is_none() && !scoped => {
+        let selected = decision
+            .map(|(effect, g)| {
+                (
+                    effect,
+                    Method::Specified(headers.method.clone()),
+                    api.into(),
+                    g,
+                )
+            })
+            .or(selected);
+        let reason = match selected {
+            Some((Effect::Allow, _, _, Grantee::One(_))) if mismatch => "subject_id changed".into(),
+            Some((Effect::Allow, _, _, Grantee::One(_))) if binding.is_none() && !scoped => {
                 "subject_id unbound".into()
             }
-            (Effect::Allow, _) => return Ok(AuthResult::Allowed),
-            (Effect::Deny, _) => return Ok(AuthResult::Denied),
-            (Effect::Review, grantee) => {
+            Some((Effect::Allow, ..)) => return Ok(AuthResult::Allowed),
+            Some((Effect::Deny, ..)) => return Ok(AuthResult::Denied),
+            Some((Effect::Review, matched_method, matched_api, grantee)) => {
                 let source = if scoped {
                     SCOPED_REVIEW
                 } else {
                     "matched review rule"
                 };
-                let method = matched_method.as_str();
-                format!("{source}: {method} {matched_api} {grantee}")
+                format!(
+                    "{source}: {} {matched_api} {grantee}",
+                    matched_method.as_str()
+                )
             }
+            None if on_miss.is_some()
+                && binding.is_some()
+                && !mismatch
+                && visitor.is_some_and(|v| v.name() != self.owner_name) =>
+            {
+                FRIEND_DEFAULT.into()
+            }
+            None => return Ok(AuthResult::Denied),
         };
         let Some(visitor) = visitor else {
             return Ok(AuthResult::Denied);
         };
-        let (name, sid) = (visitor.name(), visitor.subject_id());
-        let (method, subject) = (headers.method.as_str(), sid.as_str());
+        let (name, subject, method) = (
+            visitor.name(),
+            visitor.subject_id().as_str(),
+            headers.method.as_str(),
+        );
+        let target = ReviewTarget {
+            visitor: visitor.clone(),
+            method: method.into(),
+            api: api.into(),
+        };
         let mut conn = self.connection();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if reason == FRIEND_DEFAULT && !on_miss.expect("checked fallback")(&tx, &target)? {
+            return Ok(AuthResult::Denied);
+        }
         let time = now();
-        let key = params![time, name, subject, method, api];
+        let key = params![time, name, subject, method, api, reason];
         if !mismatch && tx.execute(CONSUME_GRANT, key)? == 1 {
             tx.commit()?;
             return Ok(AuthResult::Allowed);
         }
+        tx.execute(EXPIRE_PENDING, key)?;
         if mode == ReviewMode::Waiting {
             tx.commit()?;
-            let target = ReviewTarget {
-                visitor: visitor.clone(),
-                method: method.into(),
-                api: api.into(),
-            };
             return Ok(AuthResult::Waiting(self.reviews.add(target, reason)));
         }
-
-        tx.execute(EXPIRE_PENDING, key)?;
         let deadline = time + REVIEW_TTL;
         let id = tx.query_row(
             UPSERT_PENDING,
@@ -380,6 +409,56 @@ impl AccessService {
         self.conn.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Apply the host's contact mutation and publish its binding only after commit.
+    /// A missing binding means the contact and its named permissions were deleted.
+    pub async fn change_contact<T, E: From<Error>>(
+        &self,
+        name: &str,
+        apply: impl FnOnce(&Connection) -> Result<(T, Option<SubjectId>), E> + Send,
+    ) -> Result<T, E> {
+        validate_name(name)?;
+        if name == self.owner_name {
+            return Err(Error::Conflict("cannot change owner binding".into()).into());
+        }
+        let mut policies = self.policies.write().await;
+        let mut subjects = self.subjects.write().await;
+        let mut conn = self.connection();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Error::from)?;
+        let (result, binding) = apply(&tx)?;
+        let invalidate = binding.is_none()
+            || subjects
+                .get(name)
+                .is_some_and(|old| Some(old) != binding.as_ref());
+        if invalidate {
+            tx.execute(
+                "UPDATE access_review SET stage='expired',updated_at=?1
+                 WHERE visitor=?2 AND stage='pending' AND reason=?3",
+                params![now(), name, FRIEND_DEFAULT],
+            )
+            .map_err(Error::from)?;
+            tx.execute(INVALIDATE_GRANTS, params![now(), "*", "/", name])
+                .map_err(Error::from)?;
+        }
+        if binding.is_none() {
+            tx.execute("DELETE FROM access_rule WHERE grantee=?1", [name])
+                .map_err(Error::from)?;
+        }
+        self.commit_rules(tx, &mut policies)?;
+        self.cancel_superseded(&policies);
+        if let Some(subject) = binding {
+            subjects.insert(name.into(), subject);
+        } else {
+            subjects.remove(name);
+        }
+        if invalidate {
+            self.reviews
+                .cancel_defaults(|target| target.visitor.name() == name);
+        }
+        Ok(result)
+    }
+
     async fn change_rules<T>(
         &self,
         change: impl FnOnce(&Connection) -> Result<T, Error>,
@@ -389,7 +468,23 @@ impl AccessService {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = change(&tx)?;
         self.commit_rules(tx, &mut policies)?;
+        self.cancel_superseded(&policies);
         Ok(result)
+    }
+
+    fn cancel_superseded(&self, policies: &Policies) {
+        self.reviews.cancel_defaults(|target| {
+            target.method.parse().is_ok_and(|method| {
+                evaluate(
+                    policies,
+                    &self.owner_name,
+                    &method,
+                    &target.api,
+                    Some(&target.visitor),
+                )
+                .is_some()
+            })
+        });
     }
 
     fn commit_rules(&self, tx: Transaction<'_>, policies: &mut Policies) -> Result<(), Error> {
@@ -402,6 +497,17 @@ impl AccessService {
             policies.effect(api, method, grantee) != Some(*effect)
         });
         for (api, method, grantee, _) in removed.chain(changed) {
+            // A matching ACL supersedes the default, even if it also asks for review.
+            // Removing that rule later must not bring the old round back to life.
+            if next.effect(api, method, grantee).is_some() {
+                tx.execute(
+                    "UPDATE access_review SET stage='expired',updated_at=?1
+                     WHERE stage='pending' AND reason=?5 AND (?2='*' OR method=?2)
+                       AND (?3='/' OR api=?3 OR substr(api,1,length(?3)+1)=?3||'/')
+                       AND (?4 IN ('**','*?') OR visitor=?4)",
+                    params![time, method.as_str(), api, grantee, FRIEND_DEFAULT],
+                )?;
+            }
             tx.execute(
                 INVALIDATE_GRANTS,
                 params![time, method.as_str(), api, grantee],
@@ -485,6 +591,17 @@ impl AccessService {
     }
 
     async fn decide(&self, source: ReviewId, action: Action, remember: bool) -> Result<(), Error> {
+        self.decide_with(source, action, remember, |_, _| Ok(false))
+            .await
+    }
+
+    pub async fn decide_with(
+        &self,
+        source: ReviewId,
+        action: Action,
+        remember: bool,
+        still_eligible: impl FnOnce(&Connection, &ReviewTarget) -> Result<bool, Error> + Send,
+    ) -> Result<(), Error> {
         if let ReviewId::Live(id) = source
             && !remember
         {
@@ -500,8 +617,8 @@ impl AccessService {
                 &subjects,
                 &target,
                 &reason,
-                action,
-                false,
+                (action, false),
+                || still_eligible(&self.connection(), &target),
             )?;
             return self.reviews.resolve_one(id, action);
         }
@@ -556,8 +673,8 @@ impl AccessService {
             &subjects,
             &target,
             &reason,
-            action,
-            remember,
+            (action, remember),
+            || still_eligible(&tx, &target),
         )?;
         let visitor = &target.visitor;
         let (name, sid) = (visitor.name(), visitor.subject_id());
@@ -578,14 +695,25 @@ impl AccessService {
         tx.execute(
             "UPDATE access_review SET stage = ?1, remember = 1, decided_at = ?2, updated_at = ?2
              WHERE visitor = ?3 AND visitor_sid = ?4 AND method = ?5 AND api = ?6
-               AND stage = 'pending' AND expired_after > ?2",
-            params![stage, time, name, sid.as_str(), target.method, target.api],
+               AND stage = 'pending' AND expired_after > ?2 AND (reason=?7)=?8",
+            params![
+                stage,
+                time,
+                name,
+                sid.as_str(),
+                target.method,
+                target.api,
+                FRIEND_DEFAULT,
+                reason == FRIEND_DEFAULT
+            ],
         )?;
         self.commit_rules(tx, &mut policies)?;
         if action == Action::Allow {
             subjects.entry(name.into()).or_insert_with(|| sid.clone());
         }
-        self.reviews.resolve(&target, action);
+        self.reviews
+            .resolve(&target, action, reason == FRIEND_DEFAULT);
+        self.cancel_superseded(&policies);
         Ok(())
     }
 
@@ -611,19 +739,64 @@ impl AccessService {
     }
 }
 
+type Eligibility = fn(&Connection, &ReviewTarget) -> Result<bool, Error>;
+type Matched = (Effect, Method, String, Grantee);
+
+fn select(
+    policies: &Policies,
+    owner: &str,
+    headers: &mut Headers,
+    visitor: Option<&Visitor>,
+    wire: Option<(http::Method, String)>,
+) -> Result<Option<Matched>, Error> {
+    validate_request_path(&mut headers.path)?;
+    method_key(&Method::Specified(headers.method.clone()))?;
+    if let Some(v) = visitor {
+        validate_name(v.name())?;
+    }
+    let current = evaluate(policies, owner, &headers.method, headers.api(), visitor);
+    if let Some((method, mut path)) = wire {
+        validate_request_path(&mut path)?;
+        method_key(&Method::Specified(method.clone()))?;
+        let released = evaluate(policies, owner, &method, &path, visitor);
+        if released.as_ref().map(policy_specificity) > current.as_ref().map(policy_specificity) {
+            headers.method = method;
+            headers.path = path;
+            return Ok(released);
+        }
+    }
+    Ok(current)
+}
+
 fn validate_decision(
     policies: &Policies,
     owner_name: &str,
     subjects: &HashMap<String, SubjectId>,
     target: &ReviewTarget,
     reason: &str,
-    action: Action,
-    remember: bool,
+    (action, remember): (Action, bool),
+    eligible: impl FnOnce() -> Result<bool, Error>,
 ) -> Result<(), Error> {
     let visitor = &target.visitor;
     let name = visitor.name();
     validate_name(name)?;
     let binding = subjects.get(name);
+    if reason == FRIEND_DEFAULT {
+        let method = target
+            .method
+            .parse()
+            .map_err(|_| Error::InvalidInput("invalid review method".into()))?;
+        if name == owner_name
+            || binding != Some(visitor.subject_id())
+            || evaluate(policies, owner_name, &method, &target.api, Some(visitor)).is_some()
+            || !eligible()?
+        {
+            return Err(Error::Conflict(
+                "friend review is no longer applicable".into(),
+            ));
+        }
+        return Ok(());
+    }
     if binding.is_some_and(|known| known != visitor.subject_id()) {
         return match action {
             Action::Allow => Err(Error::Conflict(format!("subject_id changed for {name:?}"))),
@@ -636,7 +809,8 @@ fn validate_decision(
             .parse()
             .map_err(|_| Error::InvalidInput("invalid review method".into()))?;
         let (effect, _, _, grantee) =
-            evaluate(policies, owner_name, &method, &target.api, Some(visitor));
+            evaluate(policies, owner_name, &method, &target.api, Some(visitor))
+                .ok_or_else(|| Error::Conflict("request no longer requires review".into()))?;
         let unbound =
             effect == Effect::Allow && matches!(grantee, Grantee::One(_)) && binding.is_none();
         if effect != Effect::Review && !unbound {
@@ -662,12 +836,12 @@ fn evaluate(
     method: &http::Method,
     api: &str,
     visitor: Option<&Visitor>,
-) -> (Effect, Method, String, Grantee) {
+) -> Option<Matched> {
     match visitor {
         Some(visitor) if visitor.name() == owner_name => {
-            policies.evaluate(method, api, &[Grantee::One(owner_name.into())])
+            policies.matched(method, api, &[Grantee::One(owner_name.into())])
         }
-        Some(visitor) => policies.evaluate(
+        Some(visitor) => policies.matched(
             method,
             api,
             &[
@@ -676,7 +850,7 @@ fn evaluate(
                 Grantee::All,
             ],
         ),
-        None => policies.evaluate(method, api, &[Grantee::Anony, Grantee::All]),
+        None => policies.matched(method, api, &[Grantee::Anony, Grantee::All]),
     }
 }
 

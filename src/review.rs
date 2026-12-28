@@ -139,10 +139,22 @@ fn elapsed() -> Duration {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReviewTarget {
-    pub visitor: Visitor,
-    pub method: String,
-    pub api: String,
+pub struct ReviewTarget {
+    pub(crate) visitor: Visitor,
+    pub(crate) method: String,
+    pub(crate) api: String,
+}
+
+impl ReviewTarget {
+    pub fn visitor(&self) -> &Visitor {
+        &self.visitor
+    }
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+    pub fn api(&self) -> &str {
+        &self.api
+    }
 }
 
 #[derive(Debug)]
@@ -215,10 +227,19 @@ impl LiveReviews {
             .map_err(|_| Error::Conflict(format!("live review {id} was cancelled")))
     }
 
-    pub(crate) fn resolve(&self, target: &ReviewTarget, action: Action) {
+    pub(crate) fn cancel_defaults(&self, matches: impl Fn(&ReviewTarget) -> bool) {
+        self.lock().retain(|_, request| {
+            request.item.reason != crate::service::FRIEND_DEFAULT || !matches(&request.target)
+        });
+    }
+
+    pub(crate) fn resolve(&self, target: &ReviewTarget, action: Action, friend: bool) {
         let matching: Vec<_> = self
             .lock()
-            .extract_if(|_, request| request.target == *target)
+            .extract_if(|_, request| {
+                request.target == *target
+                    && (request.item.reason == crate::service::FRIEND_DEFAULT) == friend
+            })
             .collect();
         for (_, request) in matching {
             let _ = request.sender.send(action);
