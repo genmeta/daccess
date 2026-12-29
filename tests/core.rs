@@ -7,7 +7,7 @@ use std::{
 
 use access_control::{
     AccessService, Action, AuthResult, Effect, Error, Grantee, Headers, InvalidSubjectId, Method,
-    ReviewKind, ReviewStatus, SubjectId, Visitor, init_schema,
+    OnMiss, ReviewKind, ReviewStatus, SubjectId, Visitor, init_schema,
 };
 use http::HeaderMap;
 use rusqlite::Connection;
@@ -1489,7 +1489,9 @@ async fn read_as(
     let mut req = headers(path);
     req.method = http::Method::GET;
     access
-        .auth_permission(req, alice, Some(read_permission(template)), |_, _| Ok(true))
+        .auth_permission(req, alice, None, |_, _| {
+            Ok(OnMiss::Operation(read_permission(template)))
+        })
         .await
         .unwrap()
 }
@@ -1597,12 +1599,9 @@ async fn remembered_set_covers_only_listed_operations_and_keeps_explicit_denials
     req.path = "/journal/x/photo".into();
     req.method = http::Method::GET;
     let AuthResult::Waiting(live) = access
-        .auth_permission(
-            req,
-            &a,
-            Some(read_permission("/journal/{id}/photo")),
-            |_, _| Ok(true),
-        )
+        .auth_permission(req, &a, None, |_, _| {
+            Ok(OnMiss::Operation(read_permission("/journal/{id}/photo")))
+        })
         .await
         .unwrap()
     else {
@@ -1664,7 +1663,7 @@ async fn remembered_set_covers_only_listed_operations_and_keeps_explicit_denials
     req.method = http::Method::GET;
     assert!(matches!(
         access
-            .auth_permission(req, &a, Some(added), |_, _| Ok(true))
+            .auth_permission(req, &a, None, |_, _| Ok(OnMiss::Operation(added)))
             .await
             .unwrap(),
         AuthResult::Reviewing(_)
@@ -1822,7 +1821,7 @@ async fn an_approval_is_detached_from_group_labels_but_never_from_the_publisher_
     current.set = None;
     assert!(matches!(
         access
-            .auth_permission(incoming(), &v, Some(current), |_, _| Ok(true))
+            .auth_permission(incoming(), &v, None, |_, _| Ok(OnMiss::Operation(current)))
             .await
             .unwrap(),
         AuthResult::Allowed
@@ -1832,9 +1831,79 @@ async fn an_approval_is_detached_from_group_labels_but_never_from_the_publisher_
     replaced.set.as_mut().unwrap().package = replaced.package.clone();
     assert!(matches!(
         access
-            .auth_permission(incoming(), &v, Some(replaced), |_, _| Ok(true))
+            .auth_permission(incoming(), &v, None, |_, _| Ok(OnMiss::Operation(replaced)))
             .await
             .unwrap(),
         AuthResult::Reviewing(_)
     ));
+}
+
+#[tokio::test]
+async fn translated_permission_is_resolved_only_when_both_policies_miss() {
+    let access = service();
+    let alice = visitor(ALICE, 2);
+    access
+        .set_subject(ALICE, alice.subject_id().clone())
+        .await
+        .unwrap();
+    let current = "/journal/123";
+    let request = || Headers {
+        method: http::Method::GET,
+        ..headers(current)
+    };
+    let wire = || Some((http::Method::POST, "/legacy".into()));
+    let released = Method::Specified(http::Method::POST);
+    access
+        .set_rule(released.clone(), "/legacy", Effect::Deny, Grantee::Named)
+        .await
+        .unwrap();
+    assert!(matches!(
+        access
+            .auth_permission(request(), &alice, wire(), |_, _| panic!(
+                "released deny must win"
+            ))
+            .await,
+        Ok(AuthResult::Denied)
+    ));
+    access
+        .remove_rule(released, "/legacy", Grantee::Named)
+        .await
+        .unwrap();
+    let read = || {
+        access.auth_permission(request(), &alice, wire(), |_, target| {
+            assert_eq!(target.api(), current);
+            Ok(OnMiss::Operation(read_permission("/journal/{id}")))
+        })
+    };
+    let AuthResult::Reviewing(pending) = read().await.unwrap() else {
+        panic!()
+    };
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(pending.id()),
+            Action::Allow,
+            true,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(read().await, Ok(AuthResult::Allowed)));
+    access
+        .set_rule(
+            Method::Specified(http::Method::GET),
+            current,
+            Effect::Deny,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        access
+            .auth_permission(request(), &alice, wire(), |_, _| panic!(
+                "current deny must win"
+            ))
+            .await,
+        Ok(AuthResult::Denied)
+    ));
+    assert!(access.list_pending_reviews().await.unwrap().is_empty());
 }

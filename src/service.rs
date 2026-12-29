@@ -58,6 +58,14 @@ pub struct RuleRecord {
     pub updated_at: i64,
 }
 
+/// Result of a host lookup after both the current and released policies miss.
+/// Only an existing rule or the review process can authorize the request.
+pub enum OnMiss {
+    Deny,
+    Review,
+    Operation(PermissionMatch),
+}
+
 pub enum ReviewId {
     Persistent(i64),
     Live(i64),
@@ -213,7 +221,7 @@ impl AccessService {
         visitor: Option<&Visitor>,
         decision: Option<(Effect, Grantee)>,
     ) -> Result<AuthResult, Error> {
-        self.authorize(headers, visitor, decision, None, None::<Eligibility>, None)
+        self.authorize(headers, visitor, decision, None, None::<Eligibility>)
             .await
     }
 
@@ -225,15 +233,8 @@ impl AccessService {
         visitor: Option<&Visitor>,
         wire: (http::Method, String),
     ) -> Result<AuthResult, Error> {
-        self.authorize(
-            headers,
-            visitor,
-            None,
-            Some(wire),
-            None::<Eligibility>,
-            None,
-        )
-        .await
+        self.authorize(headers, visitor, None, Some(wire), None::<Eligibility>)
+            .await
     }
 
     /// Only an authenticated, bound visitor with no matching policy can use this fallback.
@@ -243,28 +244,27 @@ impl AccessService {
         visitor: &Visitor,
         on_miss: impl FnOnce(&Connection, &ReviewTarget) -> Result<bool, Error> + Send,
     ) -> Result<AuthResult, Error> {
-        self.authorize(headers, Some(visitor), None, None, Some(on_miss), None)
-            .await
+        self.auth_permission(headers, visitor, None, |db, target| {
+            Ok(if on_miss(db, target)? {
+                OnMiss::Review
+            } else {
+                OnMiss::Deny
+            })
+        })
+        .await
     }
 
-    /// Resolve the concrete request first. Only a policy miss may consult an
-    /// approved operation, and only after rechecking the bound friendship.
+    /// Compare both policies first. Resolve the current operation only for a
+    /// bound visitor on a miss, using the same transaction as grant consumption.
     pub async fn auth_permission(
         &self,
         headers: Headers,
         visitor: &Visitor,
-        permission: Option<PermissionMatch>,
-        on_miss: impl FnOnce(&Connection, &ReviewTarget) -> Result<bool, Error> + Send,
+        wire: Option<(http::Method, String)>,
+        on_miss: impl FnOnce(&Connection, &ReviewTarget) -> Result<OnMiss, Error> + Send,
     ) -> Result<AuthResult, Error> {
-        self.authorize(
-            headers,
-            Some(visitor),
-            None,
-            None,
-            Some(on_miss),
-            permission,
-        )
-        .await
+        self.authorize(headers, Some(visitor), None, wire, Some(on_miss))
+            .await
     }
 
     /// Check configured access without consuming a grant or registering a review.
@@ -294,8 +294,7 @@ impl AccessService {
         visitor: Option<&Visitor>,
         decision: Option<(Effect, Grantee)>,
         wire: Option<(http::Method, String)>,
-        on_miss: Option<impl FnOnce(&Connection, &ReviewTarget) -> Result<bool, Error> + Send>,
-        permission: Option<PermissionMatch>,
+        on_miss: Option<impl FnOnce(&Connection, &ReviewTarget) -> Result<OnMiss, Error> + Send>,
     ) -> Result<AuthResult, Error> {
         let mode = ReviewMode::from_headers(&headers.fields)?;
         // Order evaluation, grant consumption and registration with all policy changes.
@@ -353,28 +352,31 @@ impl AccessService {
             visitor.subject_id().as_str(),
             headers.method.as_str(),
         );
-        let permission = permission.filter(|_| reason == FRIEND_DEFAULT);
-        let target = ReviewTarget {
-            permission: permission.as_ref().and_then(|p| p.set.clone()),
+        let mut target = ReviewTarget {
+            permission: None,
             visitor: visitor.clone(),
             method: method.into(),
             api: api.into(),
         };
         let mut conn = self.connection();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if reason == FRIEND_DEFAULT && !on_miss.expect("checked fallback")(&tx, &target)? {
-            return Ok(AuthResult::Denied);
+        if reason == FRIEND_DEFAULT {
+            match on_miss.expect("checked fallback")(&tx, &target)? {
+                OnMiss::Deny => return Ok(AuthResult::Denied),
+                OnMiss::Review => (),
+                OnMiss::Operation(matched) => {
+                    if let Some(effect) = matched.effect(&tx, visitor, method, api)? {
+                        return Ok(if effect == Effect::Allow {
+                            AuthResult::Allowed
+                        } else {
+                            AuthResult::Denied
+                        });
+                    }
+                    target.permission = matched.set;
+                }
+            }
         }
         let time = now();
-        if let Some(matched) = permission.as_ref()
-            && let Some(effect) = matched.effect(&tx, visitor, method, api)?
-        {
-            return Ok(if effect == Effect::Allow {
-                AuthResult::Allowed
-            } else {
-                AuthResult::Denied
-            });
-        }
         let definition = target
             .permission
             .as_ref()
@@ -903,7 +905,7 @@ impl AccessService {
     }
 }
 
-type Eligibility = fn(&Connection, &ReviewTarget) -> Result<bool, Error>;
+type Eligibility = fn(&Connection, &ReviewTarget) -> Result<OnMiss, Error>;
 type Matched = (Effect, Method, String, Grantee);
 
 fn select(
