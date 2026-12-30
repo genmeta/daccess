@@ -113,42 +113,33 @@ fn schema_embeds_idempotently_and_enforces_selector_and_review_constraints() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(
-        tables,
-        [
-            "access_operation_rule",
-            "access_review",
-            "access_review_permission",
-            "access_rule",
-            "identity"
-        ]
-    );
+    assert_eq!(tables, ["access_review", "access_rule", "identity"]);
     conn.execute_batch(
-        "INSERT INTO access_rule VALUES (1, '**', 'GET', '/docs', 'allow', 1, 1);
-         INSERT INTO access_rule VALUES (2, '?', 'GET', '/docs', 'deny', 1, 1);
-         INSERT INTO access_rule VALUES (3, '*?', 'GET', '/', 'deny', 1, 1);",
+        "INSERT INTO access_rule(rule_id,grantee,method,api,effect,created_at,updated_at) VALUES (1, '**', 'GET', '/docs', 'allow', 1, 1);
+         INSERT INTO access_rule(rule_id,grantee,method,api,effect,created_at,updated_at) VALUES (2, '?', 'GET', '/docs', 'deny', 1, 1);
+         INSERT INTO access_rule(rule_id,grantee,method,api,effect,created_at,updated_at) VALUES (3, '*?', 'GET', '/', 'deny', 1, 1);",
     )
     .unwrap();
     assert!(
         conn.execute(
-            "INSERT INTO access_rule VALUES (4, '*?', 'GET', '/docs', 'deny', 1, 1)",
+            "INSERT INTO access_rule(rule_id,grantee,method,api,effect,created_at,updated_at) VALUES (4, '*?', 'GET', '/docs', 'deny', 1, 1)",
             []
         )
         .is_err()
     );
     assert!(
         conn.execute(
-            "INSERT INTO access_rule VALUES (4, '?', 'GET', '/', 'allow', 1, 1)",
+            "INSERT INTO access_rule(rule_id,grantee,method,api,effect,created_at,updated_at) VALUES (4, '?', 'GET', '/', 'allow', 1, 1)",
             []
         )
         .is_err()
     );
     assert!(
-        conn.execute("UPDATE access_rule SET api = '/docs' WHERE id = 3", [])
+        conn.execute("UPDATE access_rule SET api = '/docs' WHERE rule_id = 3", [])
             .is_err()
     );
     assert!(
-        conn.execute("UPDATE access_rule SET api = '/' WHERE id = 1", [])
+        conn.execute("UPDATE access_rule SET api = '/' WHERE rule_id = 1", [])
             .is_err()
     );
     let insert_review = "INSERT INTO access_review
@@ -1067,15 +1058,15 @@ fn standalone_open_rejects_unknown_versions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("access.db");
     let conn = Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 2).unwrap();
+    conn.pragma_update(None, "user_version", 3).unwrap();
     assert!(matches!(
         AccessService::open(&path, OWNER, subject(1), HashMap::new()),
-        Err(Error::InvalidInput(message)) if message == "unsupported access database version 2"
+        Err(Error::InvalidInput(message)) if message == "unsupported access database version 3"
     ));
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
 }
 
@@ -1088,7 +1079,7 @@ fn standalone_open_initializes_only_an_empty_database() {
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        1
+        2
     );
     drop(service);
 
@@ -1215,10 +1206,10 @@ async fn two_wal_connections_can_only_consume_one_grant() {
 
 async fn friend_pending(access: &AccessService, alice: &Visitor, path: &str) -> i64 {
     let AuthResult::Reviewing(r) = access
-        .auth_or_review(headers(path), alice, |_, target| {
+        .authorize(headers(path), alice, None, |_, target| {
             assert_eq!(target.visitor(), alice);
             assert_eq!(target.method(), "PUT");
-            Ok(true)
+            Ok(OnMiss::Review)
         })
         .await
         .unwrap()
@@ -1241,7 +1232,7 @@ async fn friend_default_only_fills_a_bound_miss_and_rechecks_before_remembering(
     for v in [visitor(ALICE, 3), visitor("unknown", 4)] {
         assert!(matches!(
             access
-                .auth_or_review(headers(RESOURCE), &v, |_, _| panic!())
+                .authorize(headers(RESOURCE), &v, None, |_, _| panic!())
                 .await
                 .unwrap(),
             AuthResult::Denied
@@ -1253,7 +1244,7 @@ async fn friend_default_only_fills_a_bound_miss_and_rechecks_before_remembering(
         .unwrap();
     assert!(matches!(
         access
-            .auth_or_review(headers(RESOURCE), &alice, |_, _| panic!())
+            .authorize(headers(RESOURCE), &alice, None, |_, _| panic!())
             .await
             .unwrap(),
         AuthResult::Denied
@@ -1305,7 +1296,12 @@ async fn friend_default_only_fills_a_bound_miss_and_rechecks_before_remembering(
         .decide_persistent_review(explicit, Action::Allow, false)
         .await
         .unwrap();
-    assert!(!access.allows(&waiting(), Some(&alice), None).await.unwrap());
+    assert!(
+        !access
+            .check(&waiting(), Some(&alice), None, |_, _| panic!())
+            .await
+            .unwrap()
+    );
     assert!(matches!(
         access.auth(headers(RESOURCE), Some(&alice)).await.unwrap(),
         AuthResult::Allowed
@@ -1340,7 +1336,9 @@ async fn friend_once_persists_is_consumed_only_once_and_remember_resolves_both_k
     let access = open();
     assert!(
         !access
-            .allows(&headers(RESOURCE), Some(&alice), None)
+            .check(&headers(RESOURCE), Some(&alice), None, |_, _| Ok(
+                OnMiss::Review
+            ))
             .await
             .unwrap()
     );
@@ -1353,8 +1351,8 @@ async fn friend_once_persists_is_consumed_only_once_and_remember_resolves_both_k
         ReviewStatus::Allowed
     );
     let (a, b) = tokio::join!(
-        access.auth_or_review(headers(RESOURCE), &alice, |_, _| Ok(true)),
-        access.auth_or_review(headers(RESOURCE), &alice, |_, _| Ok(true))
+        access.authorize(headers(RESOURCE), &alice, None, |_, _| Ok(OnMiss::Review)),
+        access.authorize(headers(RESOURCE), &alice, None, |_, _| Ok(OnMiss::Review))
     );
     assert_eq!(
         [a, b]
@@ -1369,7 +1367,7 @@ async fn friend_once_persists_is_consumed_only_once_and_remember_resolves_both_k
     );
     let next = friend_pending(&access, &alice, RESOURCE).await;
     let AuthResult::Waiting(live) = access
-        .auth_or_review(waiting(), &alice, |_, _| Ok(true))
+        .authorize(waiting(), &alice, None, |_, _| Ok(OnMiss::Review))
         .await
         .unwrap()
     else {
@@ -1390,7 +1388,7 @@ async fn friend_once_persists_is_consumed_only_once_and_remember_resolves_both_k
     let access = open();
     assert!(matches!(
         access
-            .auth_or_review(headers(RESOURCE), &alice, |_, _| panic!())
+            .authorize(headers(RESOURCE), &alice, None, |_, _| panic!())
             .await
             .unwrap(),
         AuthResult::Denied
@@ -1417,7 +1415,7 @@ async fn deleting_a_friend_cancels_default_waits_and_grants_only_after_commit() 
         .unwrap();
     let id = friend_pending(&access, &alice, RESOURCE).await;
     let AuthResult::Waiting(live) = access
-        .auth_or_review(waiting(), &alice, |_, _| Ok(true))
+        .authorize(waiting(), &alice, None, |_, _| Ok(OnMiss::Review))
         .await
         .unwrap()
     else {
@@ -1489,7 +1487,7 @@ async fn read_as(
     let mut req = headers(path);
     req.method = http::Method::GET;
     access
-        .auth_permission(req, alice, None, |_, _| {
+        .authorize(req, alice, None, |_, _| {
             Ok(OnMiss::Operation(read_permission(template)))
         })
         .await
@@ -1519,10 +1517,11 @@ async fn one_review_per_set_but_once_only_consumes_the_original_call_without_a_t
     else {
         panic!()
     };
-    let rows = access.list_pending_reviews().await.unwrap();
+    assert_eq!(access.list_pending_reviews().await.unwrap().len(), 2);
+    let rows = access.list_pending_review_groups().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].request_count, 2);
-    assert_eq!(rows[0].id, page.id());
+    assert_eq!(rows[0].item.id, page.id());
     assert_eq!(rows[0].permission.as_ref().unwrap().key, "read");
     access
         .decide_with(
@@ -1599,7 +1598,7 @@ async fn remembered_set_covers_only_listed_operations_and_keeps_explicit_denials
     req.path = "/journal/x/photo".into();
     req.method = http::Method::GET;
     let AuthResult::Waiting(live) = access
-        .auth_permission(req, &a, None, |_, _| {
+        .authorize(req, &a, None, |_, _| {
             Ok(OnMiss::Operation(read_permission("/journal/{id}/photo")))
         })
         .await
@@ -1608,7 +1607,7 @@ async fn remembered_set_covers_only_listed_operations_and_keeps_explicit_denials
         panic!()
     };
     assert_eq!(
-        access.list_pending_reviews().await.unwrap()[0].request_count,
+        access.list_pending_review_groups().await.unwrap()[0].request_count,
         3
     );
     access
@@ -1663,14 +1662,14 @@ async fn remembered_set_covers_only_listed_operations_and_keeps_explicit_denials
     req.method = http::Method::GET;
     assert!(matches!(
         access
-            .auth_permission(req, &a, None, |_, _| Ok(OnMiss::Operation(added)))
+            .authorize(req, &a, None, |_, _| Ok(OnMiss::Operation(added)))
             .await
             .unwrap(),
         AuthResult::Reviewing(_)
     ));
     assert!(matches!(
         access
-            .auth_or_review(headers("/journal/y"), &a, |_, _| Ok(true))
+            .authorize(headers("/journal/y"), &a, None, |_, _| Ok(OnMiss::Review))
             .await
             .unwrap(),
         AuthResult::Reviewing(_)
@@ -1718,8 +1717,8 @@ async fn set_writes_are_atomic_and_do_not_overwrite_current_policy() {
     };
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "CREATE TRIGGER stop_operation BEFORE INSERT ON access_operation_rule
-        WHEN NEW.api='/journal/list' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        "CREATE TRIGGER stop_operation BEFORE INSERT ON access_rule
+        WHEN NEW.scope='operation' AND NEW.api='/journal/list' BEGIN SELECT RAISE(ABORT,'stop'); END;",
     )
     .unwrap();
     assert!(
@@ -1770,13 +1769,19 @@ async fn set_writes_are_atomic_and_do_not_overwrite_current_policy() {
 #[tokio::test]
 async fn legacy_expired_or_incomplete_once_grants_do_not_revive_on_schema_upgrade() {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(include_str!("../src/sql/schema.sql"))
+    conn.execute_batch(include_str!("fixtures/access/v1.sql"))
         .unwrap();
+    // Historical reason encoding from the v0.3.0 policy evaluator.
+    conn.execute_batch(
+        "INSERT INTO access_rule(grantee,method,api,effect,created_at,updated_at)
+        VALUES ('**','GET','/legacy','review',1,1)",
+    )
+    .unwrap();
     for (id, expiry) in [(1, Some(10_i64)), (2, None), (3, Some(4102444800_i64))] {
         conn.execute(
             "INSERT INTO access_review(id,visitor,visitor_sid,method,api,stage,reason,
             remember,decided_at,grant_expires_at,created_at,updated_at,expired_after)
-            VALUES(?1,?2,?3,'GET','/legacy','allowed','matched review rule',0,2,?4,1,2,3)",
+            VALUES(?1,?2,?3,'GET','/legacy','allowed','matched review rule: GET /legacy **',0,2,?4,1,2,3)",
             rusqlite::params![id, ALICE, subject(2).as_str(), expiry],
         )
         .unwrap();
@@ -1792,6 +1797,22 @@ async fn legacy_expired_or_incomplete_once_grants_do_not_revive_on_schema_upgrad
     let status = access.review_status(3, &v).await.unwrap();
     assert_eq!(status.status, ReviewStatus::Allowed);
     assert_eq!(status.valid_before, Some(4102444800));
+    let request = || Headers {
+        method: http::Method::GET,
+        ..headers("/legacy")
+    };
+    assert!(matches!(
+        access.auth(request(), Some(&v)).await.unwrap(),
+        AuthResult::Allowed
+    ));
+    assert_eq!(
+        access.review_status(3, &v).await.unwrap().status,
+        ReviewStatus::Consumed
+    );
+    assert!(matches!(
+        access.auth(request(), Some(&v)).await.unwrap(),
+        AuthResult::Reviewing(_)
+    ));
 }
 
 #[tokio::test]
@@ -1821,7 +1842,7 @@ async fn an_approval_is_detached_from_group_labels_but_never_from_the_publisher_
     current.set = None;
     assert!(matches!(
         access
-            .auth_permission(incoming(), &v, None, |_, _| Ok(OnMiss::Operation(current)))
+            .authorize(incoming(), &v, None, |_, _| Ok(OnMiss::Operation(current)))
             .await
             .unwrap(),
         AuthResult::Allowed
@@ -1829,12 +1850,33 @@ async fn an_approval_is_detached_from_group_labels_but_never_from_the_publisher_
     let mut replaced = read_permission("/journal/{id}");
     replaced.package = "other.example/journal".into();
     replaced.set.as_mut().unwrap().package = replaced.package.clone();
+    let AuthResult::Reviewing(next) = access
+        .authorize(incoming(), &v, None, |_, _| Ok(OnMiss::Operation(replaced)))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let before = access.list_scoped_rules(Some(ALICE)).await.unwrap();
     assert!(matches!(
         access
-            .auth_permission(incoming(), &v, None, |_, _| Ok(OnMiss::Operation(replaced)))
-            .await
-            .unwrap(),
-        AuthResult::Reviewing(_)
+            .decide_with(
+                access_control::ReviewId::Persistent(next.id()),
+                Action::Allow,
+                true,
+                |_, _| Ok(true)
+            )
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(access.list_scoped_rules(Some(ALICE)).await.unwrap(), before);
+    assert_eq!(
+        access.review_status(next.id(), &v).await.unwrap().status,
+        ReviewStatus::Pending
+    );
+    assert!(matches!(
+        read_as(&access, &v, "/journal/one", "/journal/{id}").await,
+        AuthResult::Allowed
     ));
 }
 
@@ -1859,7 +1901,7 @@ async fn translated_permission_is_resolved_only_when_both_policies_miss() {
         .unwrap();
     assert!(matches!(
         access
-            .auth_permission(request(), &alice, wire(), |_, _| panic!(
+            .authorize(request(), &alice, wire(), |_, _| panic!(
                 "released deny must win"
             ))
             .await,
@@ -1870,7 +1912,7 @@ async fn translated_permission_is_resolved_only_when_both_policies_miss() {
         .await
         .unwrap();
     let read = || {
-        access.auth_permission(request(), &alice, wire(), |_, target| {
+        access.authorize(request(), &alice, wire(), |_, target| {
             assert_eq!(target.api(), current);
             Ok(OnMiss::Operation(read_permission("/journal/{id}")))
         })
@@ -1899,11 +1941,485 @@ async fn translated_permission_is_resolved_only_when_both_policies_miss() {
         .unwrap();
     assert!(matches!(
         access
-            .auth_permission(request(), &alice, wire(), |_, _| panic!(
+            .authorize(request(), &alice, wire(), |_, _| panic!(
                 "current deny must win"
             ))
             .await,
         Ok(AuthResult::Denied)
     ));
     assert!(access.list_pending_reviews().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn overlapping_versions_cannot_resolve_an_older_request_against_its_rule() {
+    use access_control::ReviewId::{Live, Persistent};
+    let s = service();
+    s.set_subject(ALICE, subject(2)).await.unwrap();
+    let a = visitor(ALICE, 2);
+    let AuthResult::Reviewing(old) = read_as(&s, &a, "/journal/list", "/journal/list").await else {
+        panic!()
+    };
+    let mut req = waiting();
+    req.method = http::Method::GET;
+    req.path = "/journal/x".into();
+    let AuthResult::Waiting(live) = s
+        .authorize(req, &a, None, |_, _| {
+            Ok(OnMiss::Operation(read_permission("/journal/{id}")))
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut updated = read_permission("/journal/{id}");
+    updated.set.as_mut().unwrap().version = "1.1.0".into();
+    let req = Headers {
+        method: http::Method::GET,
+        ..headers("/journal/y")
+    };
+    let AuthResult::Reviewing(new) = s
+        .authorize(req, &a, None, |_, _| Ok(OnMiss::Operation(updated)))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    s.decide_with(Persistent(new.id()), Action::Deny, true, |_, _| Ok(true))
+        .await
+        .unwrap();
+    for review in [Persistent(old.id()), Live(live.id())] {
+        assert!(matches!(
+            s.decide_with(review, Action::Allow, true, |_, _| Ok(true))
+                .await,
+            Err(Error::NotFound(_) | Error::Conflict(_))
+        ));
+    }
+    assert_eq!(
+        s.review_status(old.id(), &a).await.unwrap().status,
+        ReviewStatus::Expired
+    );
+    assert!(live.await.is_err());
+    assert!(matches!(
+        read_as(&s, &a, "/journal/x", "/journal/{id}").await,
+        AuthResult::Denied
+    ));
+}
+
+#[tokio::test]
+async fn released_policy_supersedes_pending_live_and_unused_grants_across_reopen() {
+    use access_control::ReviewId::{Live, Persistent};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        AccessService::open(
+            dir.path().join("acl"),
+            OWNER,
+            subject(1),
+            HashMap::from([(ALICE.into(), subject(2))]),
+        )
+        .unwrap()
+    };
+    let a = visitor(ALICE, 2);
+    let legacy = || Some((http::Method::POST, "/legacy/read/?q=1".to_owned()));
+    let check = async |s: &AccessService, path: &str, live: bool| {
+        let mut req = if live { waiting() } else { headers(path) };
+        req.method = http::Method::GET;
+        req.path = path.into();
+        s.authorize(req, &a, legacy(), |_, _| {
+            Ok(OnMiss::Operation(read_permission("/journal/{id}")))
+        })
+        .await
+        .unwrap()
+    };
+    let s = open();
+    let AuthResult::Reviewing(grant) = check(&s, "/journal/a", false).await else {
+        panic!()
+    };
+    s.decide_with(Persistent(grant.id()), Action::Allow, false, |_, _| {
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let AuthResult::Reviewing(old) = check(&s, "/journal/b", false).await else {
+        panic!()
+    };
+    drop(s);
+    let s = open();
+    let AuthResult::Waiting(live) = check(&s, "/journal/c", true).await else {
+        panic!()
+    };
+    s.set_rule(Method::Unspecified, "/legacy", Effect::Deny, Grantee::Named)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check(&s, "/journal/c", false).await,
+        AuthResult::Denied
+    ));
+    for review in [Live(live.id()), Persistent(old.id())] {
+        assert!(matches!(
+            s.decide_with(review, Action::Allow, false, |_, _| Ok(true))
+                .await,
+            Err(Error::NotFound(_) | Error::Conflict(_))
+        ));
+    }
+    assert!(live.await.is_err());
+    s.remove_rule(Method::Unspecified, "/legacy", Grantee::Named)
+        .await
+        .unwrap();
+    for r in [grant, old] {
+        assert_eq!(
+            s.review_status(r.id(), &a).await.unwrap().status,
+            ReviewStatus::Expired
+        );
+    }
+    assert!(matches!(
+        check(&s, "/journal/a", false).await,
+        AuthResult::Reviewing(_)
+    ));
+}
+
+#[tokio::test]
+async fn read_only_check_uses_the_selected_operation_but_never_opens_or_consumes_reviews() {
+    let s = service();
+    let a = visitor(ALICE, 2);
+    s.set_subject(ALICE, subject(2)).await.unwrap();
+    let req = Headers {
+        method: http::Method::GET,
+        ..headers("/journal/one")
+    };
+    let probe = async |op: access_control::PermissionMatch| {
+        s.check(&req, Some(&a), None, |_, _| Ok(OnMiss::Operation(op)))
+            .await
+            .unwrap()
+    };
+    let matched = || read_permission("/journal/{id}");
+    assert!(!probe(matched()).await);
+    assert!(s.list_pending_reviews().await.unwrap().is_empty());
+    for remember in [false, true] {
+        let AuthResult::Reviewing(r) = read_as(&s, &a, "/journal/one", "/journal/{id}").await
+        else {
+            panic!()
+        };
+        s.decide_with(
+            access_control::ReviewId::Persistent(r.id()),
+            Action::Allow,
+            remember,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe(matched()).await, remember);
+        assert!(matches!(
+            read_as(&s, &a, "/journal/one", "/journal/{id}").await,
+            AuthResult::Allowed
+        ));
+    }
+    let mut replaced = matched();
+    replaced.set = None;
+    replaced.package = "other.example/journal".into();
+    assert!(!probe(replaced).await);
+    let mut static_path = matched();
+    static_path.set = None;
+    static_path.template = req.path.clone();
+    assert!(!probe(static_path).await);
+    assert!(
+        !s.check(&req, Some(&a), None, |_, _| Ok(OnMiss::Deny))
+            .await
+            .unwrap()
+    );
+    s.set_rule(
+        Method::Unspecified,
+        "/journal",
+        Effect::Deny,
+        Grantee::Named,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !s.check(&req, Some(&a), None, |_, _| panic!(
+            "explicit deny must win"
+        ))
+        .await
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn released_review_item_and_listing_signatures_still_compile() {
+    use access_control::ReviewItem;
+    let item = ReviewItem {
+        kind: ReviewKind::Persistent,
+        id: 1,
+        visitor: ALICE.into(),
+        method: "GET".into(),
+        api: "/journal".into(),
+        reason: "matched review rule".into(),
+        requested_at: 1,
+        expired_after: Some(2),
+    };
+    assert_eq!(item.id, 1);
+    let s = service();
+    let _: Vec<ReviewItem> = s.list_pending_reviews().await.unwrap();
+    let _: Vec<ReviewItem> = s.list_expired_reviews().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_decision_rechecks_operation_rules_committed_by_another_connection() {
+    use access_control::ReviewId;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        AccessService::open(
+            dir.path().join("db"),
+            OWNER,
+            subject(1),
+            HashMap::from([(ALICE.into(), subject(2))]),
+        )
+        .unwrap()
+    };
+    let (listener, reviewer) = (open(), open());
+    let a = visitor(ALICE, 2);
+    let req = Headers {
+        method: http::Method::GET,
+        path: "/journal/one".into(),
+        ..waiting()
+    };
+    let AuthResult::Waiting(live) = listener
+        .authorize(req, &a, None, |_, _| {
+            Ok(OnMiss::Operation(read_permission("/journal/{id}")))
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let AuthResult::Reviewing(r) = read_as(&reviewer, &a, "/app/journal", "/app/journal").await
+    else {
+        panic!()
+    };
+    reviewer
+        .decide_with(ReviewId::Persistent(r.id()), Action::Deny, true, |_, _| {
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    for remember in [false, true] {
+        assert!(matches!(
+            listener
+                .decide_with(
+                    ReviewId::Live(live.id()),
+                    Action::Allow,
+                    remember,
+                    |_, _| Ok(true)
+                )
+                .await,
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert!(matches!(
+        read_as(&listener, &a, "/journal/one", "/journal/{id}").await,
+        AuthResult::Denied
+    ));
+}
+
+#[tokio::test]
+async fn live_decision_sees_a_released_denial_from_another_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        AccessService::open(
+            dir.path().join("db"),
+            OWNER,
+            subject(1),
+            HashMap::from([(ALICE.into(), subject(2))]),
+        )
+        .unwrap()
+    };
+    let (listener, reviewer) = (open(), open());
+    let a = visitor(ALICE, 2);
+    let AuthResult::Waiting(live) = listener
+        .authorize(
+            waiting(),
+            &a,
+            Some((http::Method::POST, "/legacy".into())),
+            |_, _| Ok(OnMiss::Review),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    reviewer
+        .set_rule(
+            Method::Specified(http::Method::POST),
+            "/legacy",
+            Effect::Deny,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    for remember in [false, true] {
+        assert!(matches!(
+            listener
+                .decide_with(
+                    access_control::ReviewId::Live(live.id()),
+                    Action::Allow,
+                    remember,
+                    |_, _| Ok(true)
+                )
+                .await,
+            Err(Error::Conflict(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn saving_the_listed_operation_never_grants_its_children_or_changes_scope() {
+    let access = service();
+    let alice = visitor(ALICE, 2);
+    access.set_subject(ALICE, subject(2)).await.unwrap();
+    let path = "/journal/list";
+    let AuthResult::Reviewing(r) = read_as(&access, &alice, path, path).await else {
+        panic!()
+    };
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(r.id()),
+            Action::Allow,
+            true,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    let get = Method::Specified(http::Method::GET);
+    let user = Grantee::One(ALICE.into());
+    let check = async || {
+        let child = Headers {
+            method: http::Method::GET,
+            ..headers("/journal/list/stats")
+        };
+        assert!(matches!(
+            access.auth(child, Some(&alice)).await.unwrap(),
+            AuthResult::Denied
+        ));
+        assert!(matches!(
+            read_as(&access, &alice, path, path).await,
+            AuthResult::Allowed
+        ));
+    };
+    let scoped = access.list_scoped_rules(Some(ALICE)).await.unwrap();
+    let listed = scoped.iter().find(|entry| entry.rule.api == path).unwrap();
+    assert_eq!(
+        listed.scope,
+        access_control::RuleScope::Operation {
+            package: "author.example/journal".into()
+        }
+    );
+    assert!(access.list_rules_for_api(path).await.unwrap().is_empty());
+    let conflict = access
+        .change_contact::<_, Error>(ALICE, |db| {
+            db.execute(
+                "INSERT INTO access_rule(grantee,method,api,effect,created_at,updated_at)
+                    VALUES (?1,'GET',?2,'allow',1,1)",
+                [ALICE, path],
+            )?;
+            Ok(((), Some(subject(2))))
+        })
+        .await;
+    // The database now rejects duplicate keys at INSERT, before commit.
+    assert!(matches!(conflict, Err(Error::Database(ref db))
+        if db.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)));
+    assert_eq!(access.list_scoped_rules(Some(ALICE)).await.unwrap(), scoped);
+    check().await;
+    access
+        .set_rule(get.clone(), path, Effect::Allow, user.clone())
+        .await
+        .unwrap();
+    check().await;
+    assert!(matches!(
+        access
+            .set_rule(get.clone(), path, Effect::Deny, user.clone())
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    check().await;
+    access
+        .set_rule(
+            Method::Unspecified,
+            "/journal",
+            Effect::Deny,
+            Grantee::Named,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_as(&access, &alice, path, path).await,
+        AuthResult::Denied
+    ));
+    access
+        .remove_rule(Method::Unspecified, "/journal", Grantee::Named)
+        .await
+        .unwrap();
+    check().await;
+}
+
+#[tokio::test]
+async fn display_changes_preserve_pending_receipts_waiters_and_one_use_permissions() {
+    let access = service();
+    access.set_subject(ALICE, subject(2)).await.unwrap();
+    let alice = visitor(ALICE, 2);
+    let path = "/journal/list";
+    let AuthResult::Reviewing(first) = read_as(&access, &alice, path, path).await else {
+        panic!()
+    };
+    let renamed = async |live: bool| {
+        let mut op = read_permission(path);
+        let set = op.set.as_mut().unwrap();
+        set.title = serde_json::json!({"en":"View entries"});
+        set.endpoints.reverse();
+        let req = Headers {
+            method: http::Method::GET,
+            path: path.into(),
+            ..if live { waiting() } else { headers(path) }
+        };
+        access
+            .authorize(req, &alice, None, |_, _| Ok(OnMiss::Operation(op)))
+            .await
+            .unwrap()
+    };
+    assert!(matches!(renamed(false).await,AuthResult::Reviewing(r) if r==first));
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(first.id()),
+            Action::Allow,
+            false,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(renamed(false).await, AuthResult::Allowed));
+    assert_eq!(
+        access
+            .review_status(first.id(), &alice)
+            .await
+            .unwrap()
+            .status,
+        ReviewStatus::Consumed
+    );
+    let AuthResult::Reviewing(next) = read_as(&access, &alice, path, path).await else {
+        panic!()
+    };
+    let AuthResult::Waiting(live) = renamed(true).await else {
+        panic!()
+    };
+    let groups = access.list_pending_review_groups().await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].request_count, 2);
+    access
+        .decide_with(
+            access_control::ReviewId::Persistent(next.id()),
+            Action::Allow,
+            true,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.await.unwrap(), Action::Allow);
 }

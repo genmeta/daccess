@@ -2,10 +2,15 @@
 
 ## [0.3.1]
 
+- Keep two tables. Derive read-only rule scope from the package and subject binding, and store immutable approval facts in one optional `permission_snapshot`. Translations and endpoint order do not change the grant.
+- Upgrade published v1 databases to v2 in place. Preserve rule IDs as `rule_id`, receipt sequences, historical deadlines and consumption. Reject unexpected definitions and dependent host objects. Embedded hosts own their schema version. Downgrades require a pre-upgrade backup.
+- Use `authorize` and `check` for host-aware admission and read-only checks. Preserve the 0.3.0 API.
 - Support a host-verified friend review on ACL misses and keep explicit policies authoritative.
 - Group pending reviews by visitor, subject and permission snapshot. Remembered decisions write exact operation rules atomically.
 - Remove the time limit on new one-use grants. Keep expiry and consumption information for earlier decisions.
 - Invalidate outstanding friend approvals when the contact is removed. Add read-only authorization checks for probes and status reads.
+- Recheck the released operation and the selected package route before acting on a friend review. Retire superseded reviews and unused grants across overlapping permission sets.
+- Preserve the 0.3.0 `ReviewItem` fields and list signatures. Use `ReviewGroup` for the permission snapshot and request count.
 
 ## [0.3.0]
 
