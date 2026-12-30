@@ -1,3 +1,6 @@
+mod source;
+pub(crate) use source::ReviewSource;
+
 use std::{
     collections::HashMap,
     future::Future,
@@ -13,7 +16,7 @@ use serde::Serialize;
 
 use tokio::sync::oneshot;
 
-use crate::{Error, Visitor, policy::database_api};
+use crate::{Error, PermissionSet, Visitor, policy::database_api};
 
 #[derive(Clone, Debug)]
 pub struct Headers {
@@ -128,6 +131,22 @@ pub struct ReviewItem {
     pub expired_after: Option<i64>,
 }
 
+/// One display row, with an original receipt and the confirmed scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewGroup {
+    pub item: ReviewItem,
+    pub permission: Option<PermissionSet>,
+    pub request_count: usize,
+    pub(crate) visitor_sid: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ReviewContext {
+    pub(crate) package: Option<String>,
+    pub(crate) template: Option<String>,
+    pub(crate) wire: Option<crate::Operation>,
+}
+
 pub(crate) fn now() -> i64 {
     elapsed().as_secs() as i64
 }
@@ -139,14 +158,32 @@ fn elapsed() -> Duration {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReviewTarget {
-    pub visitor: Visitor,
-    pub method: String,
-    pub api: String,
+pub struct ReviewTarget {
+    pub(crate) context: ReviewContext,
+    pub(crate) permission: Option<PermissionSet>,
+    pub(crate) visitor: Visitor,
+    pub(crate) method: String,
+    pub(crate) api: String,
+}
+
+impl ReviewTarget {
+    pub fn permission(&self) -> Option<&PermissionSet> {
+        self.permission.as_ref()
+    }
+    pub fn visitor(&self) -> &Visitor {
+        &self.visitor
+    }
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+    pub fn api(&self) -> &str {
+        &self.api
+    }
 }
 
 #[derive(Debug)]
 struct LiveRequest {
+    source: ReviewSource,
     target: ReviewTarget,
     item: ReviewItem,
     sender: oneshot::Sender<Action>,
@@ -156,7 +193,7 @@ struct LiveRequest {
 pub(crate) struct LiveReviews(Arc<Mutex<HashMap<i64, LiveRequest>>>);
 
 impl LiveReviews {
-    pub(crate) fn add(&self, target: ReviewTarget, reason: String) -> LiveReview {
+    pub(crate) fn add(&self, target: ReviewTarget, source: ReviewSource) -> LiveReview {
         static NEXT_ID: AtomicI64 = AtomicI64::new(1);
         let time = elapsed();
         NEXT_ID.fetch_max(time.as_micros() as i64, Relaxed);
@@ -168,13 +205,14 @@ impl LiveReviews {
             visitor: target.visitor.name().into(),
             method: target.method.clone(),
             api: target.api.clone(),
-            reason,
+            reason: source.stored().into(),
             requested_at: time.as_secs() as i64,
             expired_after: None,
         };
         self.lock().insert(
             id,
             LiveRequest {
+                source,
                 target,
                 item,
                 sender,
@@ -191,17 +229,22 @@ impl LiveReviews {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    pub(crate) fn pending(&self) -> Vec<ReviewItem> {
+    pub(crate) fn pending(&self) -> Vec<ReviewGroup> {
         self.lock()
             .values()
-            .map(|request| request.item.clone())
+            .map(|request| ReviewGroup {
+                item: request.item.clone(),
+                permission: request.target.permission.clone(),
+                request_count: 1,
+                visitor_sid: request.target.visitor.subject_id().as_str().to_owned(),
+            })
             .collect()
     }
 
-    pub(crate) fn target(&self, id: i64) -> Option<(ReviewTarget, String)> {
+    pub(crate) fn target(&self, id: i64) -> Option<(ReviewTarget, ReviewSource)> {
         self.lock()
             .get(&id)
-            .map(|request| (request.target.clone(), request.item.reason.clone()))
+            .map(|request| (request.target.clone(), request.source.clone()))
     }
 
     pub(crate) fn resolve_one(&self, id: i64, action: Action) -> Result<(), Error> {
@@ -215,10 +258,27 @@ impl LiveReviews {
             .map_err(|_| Error::Conflict(format!("live review {id} was cancelled")))
     }
 
-    pub(crate) fn resolve(&self, target: &ReviewTarget, action: Action) {
+    pub(crate) fn cancel_defaults(&self, matches: impl Fn(&ReviewTarget) -> bool) {
+        self.lock().retain(|_, request| {
+            request.source != ReviewSource::FriendDefault || !matches(&request.target)
+        });
+    }
+
+    pub(crate) fn resolve(&self, target: &ReviewTarget, action: Action, friend: bool) {
         let matching: Vec<_> = self
             .lock()
-            .extract_if(|_, request| request.target == *target)
+            .extract_if(|_, request| {
+                (request.target == *target
+                    || target.permission.is_some()
+                        && request.target.visitor == target.visitor
+                        && request
+                            .target
+                            .permission
+                            .as_ref()
+                            .map(PermissionSet::scope_key)
+                            == target.permission.as_ref().map(PermissionSet::scope_key))
+                    && (request.source == ReviewSource::FriendDefault) == friend
+            })
             .collect();
         for (_, request) in matching {
             let _ = request.sender.send(action);

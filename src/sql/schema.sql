@@ -1,3 +1,4 @@
+-- Frozen daccess 0.3.0 baseline. New databases apply v2_permission_reviews.sql immediately.
 CREATE TABLE IF NOT EXISTS access_rule (
     id         INTEGER PRIMARY KEY,
     grantee    TEXT NOT NULL CHECK (length(grantee) > 0),

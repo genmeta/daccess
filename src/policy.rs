@@ -190,6 +190,16 @@ impl Policies {
         api: &str,
         grantees: &[Grantee],
     ) -> (Effect, Method, String, Grantee) {
+        self.matched(method, api, grantees)
+            .unwrap_or_else(|| (Effect::Deny, Method::Unspecified, "/".into(), Grantee::All))
+    }
+
+    pub(crate) fn matched(
+        &self,
+        method: &http::Method,
+        api: &str,
+        grantees: &[Grantee],
+    ) -> Option<(Effect, Method, String, Grantee)> {
         let candidates = [Method::Specified(method.clone()), Method::Unspecified];
         let keys: Vec<_> = grantees.iter().map(ToString::to_string).collect();
         let mut api = database_api(api);
@@ -197,7 +207,7 @@ impl Policies {
             for method in &candidates {
                 for (grantee, key) in grantees.iter().zip(&keys) {
                     if let Some(effect) = self.effect(api, method, key) {
-                        return (effect, method.clone(), api.into(), grantee.clone());
+                        return Some((effect, method.clone(), api.into(), grantee.clone()));
                     }
                 }
             }
@@ -206,7 +216,7 @@ impl Policies {
             }
             api = database_api(api.rsplit_once('/').map_or("/", |(parent, _)| parent));
         }
-        (Effect::Deny, Method::Unspecified, "/".into(), Grantee::All)
+        None
     }
 }
 
